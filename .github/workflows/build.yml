@@ -28,9 +28,9 @@ jobs:
           fi
           mkdir -p source
           unzip -q txid-android.zip -d source
-          PROJECT_DIR="$(find source -type f \\( -name settings.gradle -o -name settings.gradle.kts \\) -printf '%h\\n' | head -n 1)"
+          PROJECT_DIR="$(find source -type f \( -name settings.gradle -o -name settings.gradle.kts \) -printf '%h\n' | head -n 1)"
           if [ -z "$PROJECT_DIR" ]; then
-            PROJECT_DIR="$(find source -type f \\( -name build.gradle -o -name build.gradle.kts \\) -printf '%h\\n' | head -n 1)"
+            PROJECT_DIR="$(find source -type f \( -name build.gradle -o -name build.gradle.kts \) -printf '%h\n' | head -n 1)"
           fi
           if [ -z "$PROJECT_DIR" ]; then
             echo "::error::Could not find an Android/Gradle project (settings.gradle[.kts] or build.gradle[.kts]) inside the ZIP."
