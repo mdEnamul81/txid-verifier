@@ -19,9 +19,9 @@ async function startBot(){
  const m=u.message;if(!m||!m.from)continue;const id=String(m.from.id),chat=m.chat.id,txt=String(m.text||'').trim(),admin=ADMINS.has(id);
  await pool.query('INSERT INTO users(telegram_id,username) VALUES($1,$2) ON CONFLICT(telegram_id) DO UPDATE SET username=EXCLUDED.username',[id,m.from.username||'']);
  if(txt==='/start'){states.delete(id);const r=await pool.query('SELECT balance FROM users WHERE telegram_id=$1',[id]);await say(chat,'স্বাগতম! আপনার ব্যালেন্স: ৳'+Number(r.rows[0].balance).toFixed(2),{reply_markup:{keyboard:[[{text:'💳 Deposit'},{text:'👛 Balance'}]],resize_keyboard:true}});continue;}
- if(admin&&txt.startsWith('/setmin ')){const n=Number(txt.split(/\\s+/)[1]);if(n>0){await setSetting('min_deposit',n);await say(chat,'Minimum deposit set: ৳'+n)}else await say(chat,'সঠিক পরিমাণ দিন।');continue;}
- if(admin&&txt.startsWith('/setbkash ')){await setSetting('bkash',txt.split(/\\s+/)[1]);await say(chat,'bKash নম্বর আপডেট হয়েছে।');continue;}
- if(admin&&txt.startsWith('/setnagad ')){await setSetting('nagad',txt.split(/\\s+/)[1]);await say(chat,'Nagad নম্বর আপডেট হয়েছে।');continue;}
+ if(admin&&txt.startsWith('/setmin ')){const n=Number(txt.split(/\s+/)[1]);if(n>0){await setSetting('min_deposit',n);await say(chat,'Minimum deposit set: ৳'+n)}else await say(chat,'সঠিক পরিমাণ দিন।');continue;}
+ if(admin&&txt.startsWith('/setbkash ')){await setSetting('bkash',txt.split(/\s+/)[1]);await say(chat,'bKash নম্বর আপডেট হয়েছে।');continue;}
+ if(admin&&txt.startsWith('/setnagad ')){await setSetting('nagad',txt.split(/\s+/)[1]);await say(chat,'Nagad নম্বর আপডেট হয়েছে।');continue;}
  if(admin&&txt==='/settings'){await say(chat,'Minimum: ৳'+await setting('min_deposit',env.MIN_DEPOSIT||'50')+'\\nbKash: '+await setting('bkash',env.BKASH_PERSONAL||'Not set')+'\\nNagad: '+await setting('nagad',env.NAGAD_PERSONAL||'Not set'));continue;}
  if(txt==='👛 Balance'||txt==='/balance'){const r=await pool.query('SELECT balance FROM users WHERE telegram_id=$1',[id]);await say(chat,'আপনার ব্যালেন্স: ৳'+Number(r.rows[0].balance).toFixed(2));continue;}
  if(txt==='💳 Deposit'||txt==='/deposit'){states.set(id,{step:'amount'});await say(chat,'কত টাকা ডিপোজিট করতে চান? শুধু Amount লিখুন।');continue;}
