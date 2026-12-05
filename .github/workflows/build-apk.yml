@@ -1,0 +1,76 @@
+name: Build TXID Verifier APK
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+      - name: Extract Android project and apply app icon
+        run: |
+          unzip -q txid-android.zip -d extracted
+          cd extracted/txid-android
+          python3 -m pip install --quiet pillow
+          cat > /tmp/make_icon.py <<'PY'
+          from PIL import Image, ImageDraw
+          import os, math
+          root = "app/src/main/res"
+          os.makedirs(root + "/mipmap-anydpi-v26", exist_ok=True)
+          def make(size, foreground=False):
+              scale=size/512
+              if foreground:
+                  im=Image.new("RGBA",(size,size),(0,0,0,0))
+                  d=ImageDraw.Draw(im)
+                  ox=oy=0
+              else:
+                  im=Image.new("RGBA",(size,size),(0,0,0,0))
+                  d=ImageDraw.Draw(im)
+                  d.rounded_rectangle((0,0,size-1,size-1),radius=int(86*scale),fill=(24,75,177,255))
+              def p(v): return int(v*scale)
+              # white circular arrows
+              bbox=(p(122),p(122),p(390),p(390))
+              d.arc(bbox,start=200,end=340,fill="white",width=max(1,p(34)))
+              d.arc(bbox,start=20,end=160,fill="white",width=max(1,p(34)))
+              d.polygon([(p(386),p(198)),(p(410),p(250)),(p(352),p(235))],fill="white")
+              d.polygon([(p(126),p(314)),(p(102),p(262)),(p(160),p(277))],fill="white")
+              d.ellipse((p(176),p(176),p(336),p(336)),fill=(255,181,0,255))
+              d.line([(p(220),p(258)),(p(248),p(286)),(p(300),p(226))],fill=(8,35,75,255),width=max(2,p(26)),joint="curve")
+              return im
+          sizes={"mdpi":48,"hdpi":72,"xhdpi":96,"xxhdpi":144,"xxxhdpi":192}
+          for density, sz in sizes.items():
+              out=f"{root}/mipmap-{density}"
+              os.makedirs(out,exist_ok=True)
+              make(sz).save(f"{out}/ic_launcher.webp","WEBP",quality=96)
+          make(432,True).save(root+"/drawable/ic_launcher_foreground.webp","WEBP",quality=96)
+          os.makedirs(root+"/values",exist_ok=True)
+          with open(root+"/mipmap-anydpi-v26/ic_launcher.xml","w") as f:
+              f.write('''<?xml version="1.0" encoding="utf-8"?>\n<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android"><background android:drawable="@color/ic_launcher_background"/><foreground android:drawable="@drawable/ic_launcher_foreground"/></adaptive-icon>''')
+          colors=root+"/values/colors.xml"
+          if os.path.exists(colors):
+              s=open(colors).read()
+              if "ic_launcher_background" not in s:
+                  s=s.replace("</resources>",'<color name="ic_launcher_background">#184BB1</color>\n</resources>')
+                  open(colors,"w").write(s)
+          else:
+              open(colors,"w").write('<resources><color name="ic_launcher_background">#184BB1</color></resources>')
+          PY
+          python3 /tmp/make_icon.py
+          echo "PROJECT_DIR=$GITHUB_WORKSPACE/extracted/txid-android" >> "$GITHUB_ENV"
+      - name: Build debug APK
+        run: cd "$PROJECT_DIR" && gradle assembleDebug --no-daemon --stacktrace
+      - uses: actions/upload-artifact@v4
+        with:
+          name: txid-verifier-apk
+          path: extracted/txid-android/app/build/outputs/apk/debug/app-debug.apk
