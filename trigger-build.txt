@@ -1,1 +1,1 @@
-Build APK with the requested blue and yellow app icon.
+Retry APK build after fixing workflow extraction.
