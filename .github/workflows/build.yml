@@ -5,6 +5,8 @@ on:
     branches: [main, master]
     paths:
       - 'txid-android.zip'
+      - 'icon-overlay.xml'
+      - 'trigger-build.txt'
   workflow_dispatch:
 
 permissions:
@@ -23,22 +25,28 @@ jobs:
         run: |
           set -euo pipefail
           if [ ! -f txid-android.zip ]; then
-            echo "::error::txid-android.zip is missing from the repository root. Upload the Android project ZIP first."
+            echo "::error::txid-android.zip is missing from the repository root."
             exit 1
           fi
           mkdir -p source
           unzip -q txid-android.zip -d source
-          PROJECT_DIR="$(find source -type f \( -name settings.gradle -o -name settings.gradle.kts \) -printf '%h\n' | head -n 1)"
+          PROJECT_DIR="$(find source -type f \\( -name settings.gradle -o -name settings.gradle.kts \\) -printf '%h\\n' | head -n 1)"
           if [ -z "$PROJECT_DIR" ]; then
-            PROJECT_DIR="$(find source -type f \( -name build.gradle -o -name build.gradle.kts \) -printf '%h\n' | head -n 1)"
+            PROJECT_DIR="$(find source -type f \\( -name build.gradle -o -name build.gradle.kts \\) -printf '%h\\n' | head -n 1)"
           fi
           if [ -z "$PROJECT_DIR" ]; then
-            echo "::error::Could not find an Android/Gradle project (settings.gradle[.kts] or build.gradle[.kts]) inside the ZIP."
-            find source -maxdepth 3 -type f | head -n 80
+            echo "::error::Could not find Android Gradle project."
             exit 1
           fi
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
           echo "Found project at: $PROJECT_DIR"
+
+      - name: Apply requested app icon
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$PROJECT_DIR/app/src/main/res/drawable"
+          cp icon-overlay.xml "$PROJECT_DIR/app/src/main/res/drawable/ic_launcher.xml"
 
       - name: Set up Java
         uses: actions/setup-java@v4
