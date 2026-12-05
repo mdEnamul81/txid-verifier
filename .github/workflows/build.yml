@@ -17,27 +17,23 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Check and extract Android source
+      - name: Extract Android source
         shell: bash
         run: |
           set -euo pipefail
-          if [ ! -f txid-android.zip ]; then
-            echo "::error::txid-android.zip is missing from the repository root."
-            exit 1
-          fi
           mkdir -p source
           unzip -q txid-android.zip -d source
-          PROJECT_DIR="$(find source -type f \\( -name settings.gradle -o -name settings.gradle.kts \\) -printf '%h\\n' | head -n 1)"
-          if [ -z "$PROJECT_DIR" ]; then
-            PROJECT_DIR="$(find source -type f \\( -name build.gradle -o -name build.gradle.kts \\) -printf '%h\\n' | head -n 1)"
+          SETTINGS_FILE="$(find source -type f -name settings.gradle.kts | head -n 1)"
+          if [ -z "$SETTINGS_FILE" ]; then
+            SETTINGS_FILE="$(find source -type f -name settings.gradle | head -n 1)"
           fi
-          if [ -z "$PROJECT_DIR" ]; then
-            echo "::error::Could not find Android Gradle project."
+          if [ -z "$SETTINGS_FILE" ]; then
+            echo "::error::Gradle settings file not found in txid-android.zip"
             exit 1
           fi
+          PROJECT_DIR="$(dirname "$SETTINGS_FILE")"
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
           echo "Found project at: $PROJECT_DIR"
 
@@ -48,17 +44,14 @@ jobs:
           mkdir -p "$PROJECT_DIR/app/src/main/res/drawable"
           cp icon-overlay.xml "$PROJECT_DIR/app/src/main/res/drawable/ic_launcher.xml"
 
-      - name: Set up Java
-        uses: actions/setup-java@v4
+      - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v4
+      - uses: android-actions/setup-android@v4
 
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
 
@@ -67,15 +60,9 @@ jobs:
         run: |
           set -euo pipefail
           cd "$PROJECT_DIR"
-          if [ -f ./gradlew ]; then
-            chmod +x ./gradlew
-            ./gradlew assembleDebug --no-daemon --stacktrace
-          else
-            gradle assembleDebug --no-daemon --stacktrace
-          fi
+          gradle assembleDebug --no-daemon --stacktrace
 
-      - name: Upload APK
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
           name: txid-verifier-apk
           path: source/**/build/outputs/apk/debug/*.apk
