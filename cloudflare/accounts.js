@@ -196,12 +196,12 @@ async function startSession(env,a,req){
 const unhex=s=>Uint8Array.from(s.match(/../g)||[],x=>parseInt(x,16));
 const tohex=a=>Array.from(new Uint8Array(a),x=>x.toString(16).padStart(2,'0')).join('');
 async function noticeKey(env){return crypto.subtle.importKey('raw',unhex(await hash('bazerbd-key-notice-v7:'+env.ADMIN_KEY)),{name:'AES-GCM'},false,['encrypt','decrypt']);}
-async function saveKeyStatement(env,id,kind,key){
+async function saveKeyStatement(env,id,kind,key,replace=false){
  const iv=crypto.getRandomValues(new Uint8Array(12)),additionalData=enc.encode('saved:'+id+':'+kind);
  const cipher=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData},await noticeKey(env),enc.encode(key));
  const kh=await hash(key);
  const table=kind==='device'?'self_accounts':'self_bot_keys',column=kind==='device'?'id':'account_id';
- return stmt(env,'INSERT INTO self_saved_keys(account_id,kind,iv,cipher) SELECT ?,?,?,? WHERE EXISTS(SELECT 1 FROM '+table+' WHERE '+column+'=? AND key_hash=?) ON CONFLICT(account_id,kind) DO NOTHING',id,kind,tohex(iv),tohex(cipher),id,kh);
+ return stmt(env,'INSERT INTO self_saved_keys(account_id,kind,iv,cipher) SELECT ?,?,?,? WHERE EXISTS(SELECT 1 FROM '+table+' WHERE '+column+'=? AND key_hash=?) ON CONFLICT(account_id,kind) '+(replace?'DO UPDATE SET iv=excluded.iv,cipher=excluded.cipher':'DO NOTHING'),id,kind,tohex(iv),tohex(cipher),id,kh);
 }
 async function readSavedKey(env,a,kind){
  const row=await stmt(env,'SELECT iv,cipher FROM self_saved_keys WHERE account_id=? AND kind=?',a.id,kind).first();
@@ -211,6 +211,23 @@ async function readSavedKey(env,a,kind){
  const active=kind==='device'?await stmt(env,'SELECT key_hash FROM self_accounts WHERE id=? AND enabled=1',a.id).first():await stmt(env,'SELECT key_hash FROM self_bot_keys WHERE account_id=?',a.id).first();
  return active&&equal(await hash(key),active.key_hash)?key:'';
  }catch{return '';}
+}
+async function rotationToken(env,a,kind,current){return hash(env.ADMIN_KEY+':explicit-rotation:'+a.session+':'+a.id+':'+kind+':'+current);}
+async function rotateOwnKey(req,env,a,d,kind){
+ if(d.confirm!=='yes')fail(422,'Confirm key replacement');
+ const password=String(d.current_password||'');
+ if(!password||password.length>128||enc.encode(password).length>512)fail(422,'Enter your current website password');
+ await limitPassword(req,env);
+ const credentials=await stmt(env,'SELECT salt,digest FROM self_web_passwords WHERE account_id=? UNION ALL SELECT salt,digest FROM self_named_passwords WHERE account_id=?',a.id,a.id).first();
+ if(!credentials||!equal(await passwordDigest(env,password,credentials.salt),credentials.digest))fail(403,'Incorrect website password or password not set');
+ const table=kind==='device'?'self_accounts':'self_bot_keys',column=kind==='device'?'id':'account_id';
+ const row=await stmt(env,'SELECT key_hash FROM '+table+' WHERE '+column+'=?',a.id).first();
+ if(!row)fail(409,'Create your key first');
+ if(!equal(String(d.rotation_token||''),await rotationToken(env,a,kind,row.key_hash)))fail(409,'Key changed already. Refresh the page.');
+ const key=kind==='device'?newDeviceKey():'b1_'+random(),kh=await hash(key);
+ const update=kind==='device'?stmt(env,'UPDATE self_accounts SET key_hash=?,upload_hash=? WHERE id=? AND key_hash=? AND enabled=1',kh,await hash(await uploadKey(key)),a.id,row.key_hash):stmt(env,'UPDATE self_bot_keys SET key_hash=? WHERE account_id=? AND key_hash=?',kh,a.id,row.key_hash);
+ const results=await env.DB.batch([update,await saveKeyStatement(env,a.id,kind,key,true)]);
+ if(results[0].meta.changes!==1)fail(409,'Key changed already. Refresh the page.');
 }
 const redirectPage=(location,extra={})=>new Response(null,{status:303,headers:{...headers,...extra,Location:location}});
 const formOrigin=(req,u)=>{if(req.headers.get('Origin')!==u.origin)fail(403,'Invalid form origin');};
@@ -248,9 +265,10 @@ function userPage(s,token,u,newBotKey='',newDevice='',hasPassword=false){
  const q=esc((u.searchParams.get('q')||'').slice(0,64));
  const href='/account?view='+view+'&amp;range='+range+'&amp;q='+encodeURIComponent(u.searchParams.get('q')||'')+'&amp;page=';
  const history='<section class="card"><div class="sectionhead"><h2>'+(view==='home'?'Recent Transactions':'Transactions')+'</h2><a href="/account?view=transactions&amp;range=all">View all</a></div><form class="filters" method="get" action="/account"><input type="hidden" name="view" value="'+view+'"><label>Period<select name="range">'+['today','7d','30d','all'].map(x=>'<option '+(x===range?'selected':'')+'>'+x+'</option>').join('')+'</select></label><label>TXID<input name="q" maxlength="64" value="'+q+'" placeholder="Search TXID"></label><button>Search</button></form>'+(reports||'<div class="empty">▤<b>No transactions recorded</b>Reports appear after your Android gateway syncs.</div>')+'<p class="note">Page '+(s.page+1)+' '+(s.page>0?'<a href="'+href+(s.page-1)+'">Previous</a> ':'')+(s.has_more?'<a href="'+href+(s.page+1)+'">Next</a>':'')+'</p></section>';
- const device='<section class="card"><h2>Device Authorization</h2><p class="muted">'+state+'</p><p>Sign in to the Android app with your account email and a separate device key.</p>'+(newDevice?'<p>Your permanent Device Key. Keep it private. Refresh and login will not change it.</p>'+keyCopy(newDevice):'')+'<form method="post" action="/account/device">'+hidden+'<p class="note">Your Device Key is permanent. If an older key is not displayed, enter your previously saved key to restore its display without changing it.</p><input name="existing_key" type="password" placeholder="Previously saved Device Key" autocomplete="off"><p><button>Show / save existing key</button></p></form><a class="button secondary" href="/downloads/bazerbd-pay-accounts.apk">↓ Download Android APK</a></section>';
+ const rotateForm=(kind,proof)=>proof?'<details class="card"><summary>Change '+(kind==='device'?'Device Key':'Bot API Key')+'</summary><p class="note">'+(kind==='device'?'Old app access will stop. Sync pending reports first, then sign in using the new key.':'Old bot API key will stop working. Update your bot configuration.')+'</p><form method="post" action="/account/'+kind+'">'+hidden+'<input type="hidden" name="action" value="replace"><input type="hidden" name="rotation_token" value="'+esc(proof)+'"><label>Current website password<input type="password" name="current_password" autocomplete="current-password" required></label><label class="inline"><input type="checkbox" name="confirm" value="yes" required> I understand the old key will stop working.</label><p><button>Confirm change</button></p></form></details>':'';
+ const device='<section class="card"><h2>Device Authorization</h2><p class="muted">'+state+'</p><p>Sign in to the Android app with your account email and a separate device key.</p>'+(newDevice?'<p>Your Device Key. Refresh and login will not change it.</p>'+keyCopy(newDevice):'')+'<form method="post" action="/account/device">'+hidden+'<p class="note">Your Device Key stays the same unless you confirm a change. If an older key is not displayed, enter your previously saved key to restore its display without changing it.</p><input name="existing_key" type="password" placeholder="Previously saved Device Key" autocomplete="off"><p><button>Show / save existing key</button></p></form><a class="button secondary" href="/downloads/bazerbd-pay-accounts.apk">↓ Download Android APK</a></section>'+rotateForm('device',s.device_rotation);
  const profile='<section class="card"><h2>My profile</h2><p>'+esc(s.email)+'</p><p class="note">Email ownership is not verified. Website password and app key are separate. Email recovery is unavailable.</p>'+logout+'</section>'+(!hasPassword?'<section class="card"><h2>Set website password</h2><form method="post" action="/account/password">'+hidden+'<input name="password" type="password" required minlength="12" maxlength="128" placeholder="New website password" autocomplete="new-password"><input name="confirm_password" type="password" required minlength="12" maxlength="128" placeholder="Confirm password" autocomplete="new-password"><button>Save password</button></form></section>':'')+device;
- const api='<section class="card"><div class="sectionhead"><h2>Bot API</h2><span class="badge '+(s.bot_enabled?'':'off')+'">'+(s.bot_enabled?'Enabled':'Disabled')+'</span></div>'+(newBotKey?'<p>Your permanent Bot API Key. Keep it private.</p>'+keyCopy(newBotKey):'')+'<form method="post" action="/account/bot">'+hidden+'<button name="action" value="create">Create / enable API key</button> <button class="secondary" name="action" value="disable">Disable</button></form><form method="post" action="/account/bot">'+hidden+'<p class="note">Existing key not visible? Enter your saved Bot API Key to restore its display.</p><input type="password" name="existing_key" autocomplete="off" placeholder="Previously saved Bot API Key"><button class="secondary">Save existing key</button></form></section><section class="card"><h2>Developer API</h2><p>Use your Bot API key in the <code>x-bot-key</code> request header.</p><small>List enabled payment methods</small><span class="apicode">GET '+esc(u.origin)+'/api/self/bot/methods</span><small>Claim a reviewed payment for an order</small><span class="apicode">POST '+esc(u.origin)+'/api/self/bot/claim</span><p class="note">JSON fields: order_id, method, txid, amount (BDT). The same reviewed payment cannot be claimed for two orders. Integrate these endpoints once into your bot. Credit orders idempotently.</p><div class="notice">SMS alone is not proof of payment. Claims require independent review of official records.</div></section>';
+ const api='<section class="card"><div class="sectionhead"><h2>Bot API</h2><span class="badge '+(s.bot_enabled?'':'off')+'">'+(s.bot_enabled?'Enabled':'Disabled')+'</span></div>'+(newBotKey?'<p>Your Bot API Key. It changes only when you confirm replacement.</p>'+keyCopy(newBotKey):'')+'<form method="post" action="/account/bot">'+hidden+'<button name="action" value="create">Create / enable API key</button> <button class="secondary" name="action" value="disable">Disable</button></form><form method="post" action="/account/bot">'+hidden+'<p class="note">Existing key not visible? Enter your saved Bot API Key to restore its display.</p><input type="password" name="existing_key" autocomplete="off" placeholder="Previously saved Bot API Key"><button class="secondary">Save existing key</button></form></section><section class="card"><h2>Developer API</h2><p>Use your Bot API key in the <code>x-bot-key</code> request header.</p><small>List enabled payment methods</small><span class="apicode">GET '+esc(u.origin)+'/api/self/bot/methods</span><small>Claim a reviewed payment for an order</small><span class="apicode">POST '+esc(u.origin)+'/api/self/bot/claim</span><p class="note">JSON fields: order_id, method, txid, amount (BDT). The same reviewed payment cannot be claimed for two orders. Integrate these endpoints once into your bot. Credit orders idempotently.</p><div class="notice">SMS alone is not proof of payment. Claims require independent review of official records.</div></section>'+rotateForm('bot',s.bot_rotation);
  const heading='<div class="sectionhead"><h1>'+({home:'Dashboard',wallets:'Payment methods',analytics:'Analytics',transactions:'Transaction history',devices:'Manage devices',api:'Developer API',profile:'My profile'}[view])+'</h1>'+(['home','analytics','transactions'].includes(view)?filter:'')+'</div>';
  const welcome='<section class="welcome"><h2>Welcome to BazerBD Pay</h2><p class="muted">Your payment workspace</p><div class="statusline"><b>Payment methods</b><span>'+methodsEnabled+' / 3 active</span></div><p class="note">'+state+'</p><div class="setup-row"><a href="/account?view=wallets">Payment settings</a><a href="/account?view=devices">Connect Android</a><a href="/account?view=api">Bot API</a></div></section>';
  const content=heading+(view==='wallets'?'<div class="wallets">'+wallets+'</div>':view==='devices'?device:view==='api'?api:view==='profile'?profile:view==='transactions'?history:(view==='home'?welcome:'')+'<div class="metrics">'+metrics+'</div>'+history);
@@ -283,6 +301,7 @@ async function webRoute(req,env,u){
  const named=await stmt(env,'SELECT account_name FROM self_named_passwords WHERE account_id=?',a.id).first();
  if(p==='/account'&&v==='GET'){
   const view=u.searchParams.get('view'),s=await snapshot(env,a,u);s.account_name=named?.account_name||'';
+  if(hasPassword){s.device_rotation=await rotationToken(env,a,'device',a.key_hash);const b=await stmt(env,'SELECT key_hash FROM self_bot_keys WHERE account_id=?',a.id).first();if(b)s.bot_rotation=await rotationToken(env,a,'bot',b.key_hash);}
   return html(userPage(s,await webCsrf(env,a),u,view==='api'?await readSavedKey(env,a,'bot'):'',['devices','profile'].includes(view)?await readSavedKey(env,a,'device'):'',hasPassword));
  }
  if(v!=='POST')fail(405,'Method not allowed');
@@ -295,7 +314,7 @@ async function webRoute(req,env,u){
  if(p==='/account/review'){await review(env,a,d);return new Response(null,{status:303,headers:{...headers,Location:'/account?view=analytics'}});}
  if(p==='/account/password'){await setWebsitePassword(env,a,d);return new Response(null,{status:303,headers:{...headers,Location:'/account?view=profile'}});}
  if(p==='/account/device'){
-  // Existing device authorization never changes on repeated requests.
+  if(d.action==='replace'){await rotateOwnKey(req,env,a,d,'device');return redirectPage('/account?view=devices');}
   if(d.existing_key){
    const key=String(d.existing_key);
    if(!keyPattern.test(key)||!equal(await hash(key),a.key_hash))fail(403,'Key does not match your existing device');
@@ -304,6 +323,7 @@ async function webRoute(req,env,u){
   return redirectPage('/account?view=devices');
  }
  if(p==='/account/bot'){
+  if(d.action==='replace'){await rotateOwnKey(req,env,a,d,'bot');return redirectPage('/account?view=api');}
   if(d.existing_key){
    const key=String(d.existing_key),old=await stmt(env,'SELECT key_hash FROM self_bot_keys WHERE account_id=?',a.id).first();
    if(!old||!botPattern.test(key)||!equal(await hash(key),old.key_hash))fail(403,'Key does not match your existing bot key');
