@@ -1,0 +1,51 @@
+name: Test and publish BazerBD Pay SMS sandbox matching v16
+
+on:
+  push:
+    branches: [sms-test-balance-v16]
+    paths:
+      - 'cloudflare/accounts.js'
+      - 'cloudflare/accounts.test.mjs'
+      - '.github/workflows/publish-sms-test-balance-v16.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: bazerbd-sms-test-balance-v16
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  test-and-publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Check account API and website
+        run: |
+          node --check cloudflare/accounts.js
+          node --experimental-sqlite --test cloudflare/accounts.test.mjs
+      - name: Publish read-only SMS sandbox matching
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch origin refs/heads/cloudflare-pay-v2:refs/remotes/origin/cloudflare-pay-v2
+          if git diff --quiet HEAD origin/cloudflare-pay-v2 -- cloudflare/accounts.js; then
+            echo "Dashboard already published"
+            exit 0
+          fi
+          git diff --quiet b3026364e9f2b33c39978b39b48d3fbca74a7c97 origin/cloudflare-pay-v2 -- cloudflare/accounts.js cloudflare/worker.js cloudflare/wrangler.jsonc
+          git worktree add --detach "$RUNNER_TEMP/production" origin/cloudflare-pay-v2
+          cp cloudflare/accounts.js "$RUNNER_TEMP/production/cloudflare/accounts.js"
+          cd "$RUNNER_TEMP/production"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add cloudflare/accounts.js
+          git commit -m "Publish tested BazerBD Pay SMS sandbox matching v16"
+          git push origin HEAD:cloudflare-pay-v2

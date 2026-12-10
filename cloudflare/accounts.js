@@ -134,6 +134,13 @@ async function botAuth(req,env){
   return row?{row,duplicate:results[1].meta.changes===0}:null;
  }
  // Read-only account-scoped diagnostics. This does not certify any payment.
+// Read-only SMS matching for non-spendable sandbox balances, never a claim.
+async function botTestMatch(req,env,a){
+ const d=await data(req),m=normalizeMethod(d.method),t=txid(d.txid),p=amount(d.amount);
+ if(p>10000)fail(422,'Sandbox test limit is BDT 100');
+ const row=await stmt(env,"SELECT p.status FROM self_payments p JOIN self_methods m ON p.account_id=m.account_id AND p.method=m.method WHERE p.account_id=? AND p.method=? AND p.txid=? AND p.amount_paisa=? AND p.status IN ('pending_review','verified') AND p.reported_at>=datetime('now','-15 minutes') AND m.enabled=1",a.id,m,t,p).first();
+ return json({ok:true,test_only:true,matched:!!row,method:m,txid:t,amount_paisa:p,settlement_confirmed:false});
+}
 async function botGatewayStatus(env,a){
  const device=await stmt(env,'SELECT last_seen FROM self_accounts WHERE id=?',a.id).first();
  const counts=await stmt(env,"SELECT status,COUNT(*) AS count FROM self_payments WHERE account_id=? GROUP BY status",a.id).all();
@@ -386,6 +393,7 @@ export async function accountRoute(req,env){
   if(p==='/api/mobile/dashboard'&&v==='GET'){const a=await auth(req,env);return json(await snapshot(env,a,u));}
   if(p==='/api/self/bot/settings'&&v==='POST'){const a=await auth(req,env);return json(await botSettings(env,a,await data(req)));}
   if(p==='/api/self/bot/methods'&&v==='GET'){const a=await botAuth(req,env);const m=await stmt(env,'SELECT method,account_number,account_type FROM self_methods WHERE account_id=? AND enabled=1 ORDER BY method',a.id).all();return json({ok:true,methods:m.results});}
+  if(p==='/api/self/bot/test-match'&&v==='POST'){const a=await botAuth(req,env);return await botTestMatch(req,env,a);}
   if(p==='/api/self/bot/status'&&v==='GET'){const a=await botAuth(req,env);return await botGatewayStatus(env,a);}
   if(p==='/api/self/bot/claim'&&v==='POST'){const a=await botAuth(req,env);return await botClaim(req,env,a);}
   if(p==='/api/self/settings'&&v==='POST'){const a=await auth(req,env);await settings(env,a,await data(req));return json({ok:true});}
