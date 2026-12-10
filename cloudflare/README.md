@@ -1,0 +1,3 @@
+# BazerBD Pay v2 — Cloudflare deployment
+
+This folder contains the existing payment backend. Do not deploy until the full UUID of the existing txid-db database has replaced the placeholder in wrangler.jsonc. Use existing Worker txid-verifier, production branch cloudflare-pay-v2, root directory cloudflare, no build command, deploy command npx wrangler deploy --keep-vars. Disable preview builds. Keep ADMIN_KEY as a dashboard secret; never commit it. Existing schema must contain devices, payments, audit, payment_methods. SMS reports require independent verification before credit. No automatic Telegram balance integration is included.

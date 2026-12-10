@@ -1,0 +1,14 @@
+{
+  "name": "txid-verifier",
+  "main": "worker.js",
+  "compatibility_date": "2026-12-09",
+  "workers_dev": true,
+  "keep_vars": true,
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "txid-db",
+      "database_id": "REPLACE_WITH_EXISTING_D1_DATABASE_ID"
+    }
+  ]
+}
