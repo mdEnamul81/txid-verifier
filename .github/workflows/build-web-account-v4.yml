@@ -18,6 +18,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-node@v4
         with:
@@ -109,7 +111,7 @@ jobs:
           unzip -tq "$apk"
           unzip -Z1 "$apk" | grep -Fx AndroidManifest.xml
           test "$(stat -c%s "$apk")" -lt 26214400
-          git fetch origin cloudflare-pay-v2
+          git fetch origin refs/heads/cloudflare-pay-v2:refs/remotes/origin/cloudflare-pay-v2
           # Refuse to overwrite any newer backend changes.
           git diff --quiet 5c5189c940885159ccce542a4ef5fcbe6a7f7c26 origin/cloudflare-pay-v2 -- cloudflare/accounts.js cloudflare/worker.js
           git worktree add --detach "$RUNNER_TEMP/production" origin/cloudflare-pay-v2
