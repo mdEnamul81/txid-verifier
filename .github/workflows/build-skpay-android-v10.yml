@@ -1,0 +1,128 @@
+name: Test build and publish skpay v5.2.0
+
+on:
+  push:
+    branches: [skpay-android-v10]
+    paths:
+      - 'android-dashboard/**'
+      - 'cloudflare/**'
+      - '.github/workflows/build-skpay-android-v10.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Test account isolation and bot claims
+        run: node --experimental-sqlite --test cloudflare/accounts.test.mjs
+
+      - name: Extract Android source
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p source
+          unzip -q txid-android.zip -d source
+          SETTINGS_FILE="$(find source -type f -name settings.gradle.kts | head -n 1)"
+          if [ -z "$SETTINGS_FILE" ]; then
+            SETTINGS_FILE="$(find source -type f -name settings.gradle | head -n 1)"
+          fi
+          if [ -z "$SETTINGS_FILE" ]; then
+            echo "::error::Gradle settings file not found in txid-android.zip"
+            exit 1
+          fi
+          PROJECT_DIR="$(dirname "$SETTINGS_FILE")"
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Found project at: $PROJECT_DIR"
+
+      - name: Install mobile dashboard overlay
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import os, shutil
+          root = Path(os.environ["PROJECT_DIR"])
+          src = root / "app/src/main/java/com/txid/verifier"
+          shutil.copyfile("android-dashboard/MobileDashboard.kt", src / "MobileDashboard.kt")
+          f = src / "MainActivity.kt"
+          s = f.read_text()
+          old = "setContent { AppRoot(this, resumeTick.intValue) }"
+          assert old in s
+          f.write_text(s.replace(old, "setContent { MobileDashboardRoot(this, resumeTick.intValue) }"))
+          g = root / "app/build.gradle.kts"
+          s = g.read_text()
+          assert "versionCode = 1" in s and 'versionName = "1.0.0"' in s
+          g.write_text(s.replace("versionCode = 1", "versionCode = 10").replace('versionName = "1.0.0"', 'versionName = "5.2.0"').replace('applicationId = "com.txid.verifier"', 'applicationId = "com.txid.verifier.accounts"'))
+          manifest = root / "app/src/main/AndroidManifest.xml"
+          manifest.write_text(manifest.read_text().replace('android:label="TXID Verifier"', 'android:label="skpay"'))
+          PY
+
+      - name: Apply requested app icon
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$PROJECT_DIR/app/src/main/res/drawable"
+          cp icon-overlay.xml "$PROJECT_DIR/app/src/main/res/drawable/ic_launcher.xml"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: android-actions/setup-android@v4
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Build debug APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          gradle assembleDebug --no-daemon --stacktrace
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: skpay-v520-apk
+          path: source/**/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 14
+
+
+      - name: Publish renamed APK to existing production branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t apks < <(find "$PROJECT_DIR/app/build/outputs/apk/debug" -type f -name '*.apk')
+          test "${#apks[@]}" -eq 1
+          apk="${apks[0]}"
+          unzip -tq "$apk"
+          unzip -Z1 "$apk" | grep -Fx AndroidManifest.xml
+          test "$(stat -c%s "$apk")" -lt 26214400
+          git fetch origin refs/heads/cloudflare-pay-v2:refs/remotes/origin/cloudflare-pay-v2
+          # Refuse to overwrite any newer backend changes.
+          if ! git diff --quiet HEAD origin/cloudflare-pay-v2 -- cloudflare/accounts.js cloudflare/worker.js; then
+            git diff --quiet d838a11e191f57a7aee40914b5ccfb212c95eea5 origin/cloudflare-pay-v2 -- cloudflare/accounts.js cloudflare/worker.js
+          fi
+          git worktree add --detach "$RUNNER_TEMP/production" origin/cloudflare-pay-v2
+          dest="$RUNNER_TEMP/production"
+          mkdir -p "$dest/cloudflare/public/downloads"
+          cp "$apk" "$dest/cloudflare/public/downloads/bazerbd-pay-accounts.apk"
+          cd "$dest"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add cloudflare/public/downloads/bazerbd-pay-accounts.apk
+          git commit -m "Publish tested skpay v5.2.0 website and Android APK"
+          git push origin HEAD:cloudflare-pay-v2
