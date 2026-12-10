@@ -31,6 +31,7 @@ export const schema=[
  "CREATE TABLE IF NOT EXISTS self_web_passwords(email TEXT PRIMARY KEY,account_id TEXT NOT NULL UNIQUE REFERENCES self_accounts(id),salt TEXT NOT NULL,digest TEXT NOT NULL)",
  "CREATE TABLE IF NOT EXISTS self_login_limits(bucket TEXT PRIMARY KEY,count INTEGER NOT NULL,expires INTEGER NOT NULL)",
  "CREATE TABLE IF NOT EXISTS self_named_passwords(email TEXT NOT NULL,account_name TEXT NOT NULL,account_id TEXT NOT NULL UNIQUE REFERENCES self_accounts(id),salt TEXT NOT NULL,digest TEXT NOT NULL,PRIMARY KEY(email,account_name))",
+ "CREATE TABLE IF NOT EXISTS self_saved_keys(account_id TEXT NOT NULL REFERENCES self_accounts(id),kind TEXT NOT NULL,iv TEXT NOT NULL,cipher TEXT NOT NULL,PRIMARY KEY(account_id,kind))",
  "CREATE TABLE IF NOT EXISTS self_key_notices(session_hash TEXT NOT NULL,kind TEXT NOT NULL,account_id TEXT NOT NULL,iv TEXT NOT NULL,cipher TEXT NOT NULL,expires INTEGER NOT NULL,PRIMARY KEY(session_hash,kind))"
 ];
 async function setup(env){await env.DB.batch(schema.map(s=>stmt(env,s)));}
@@ -43,7 +44,7 @@ async function signup(req,env){
  const kh=await hash(key),uh=await hash(await uploadKey(key));
  await setup(env);
  const existing=await stmt(env,'SELECT id,email,enabled FROM self_accounts WHERE key_hash=?',kh).first();
- if(existing){if(existing.email!==email||existing.enabled!==1)fail(403,'Account unavailable');return json({ok:true,email,device_key:key,upload_key:await uploadKey(key)});}
+ if(existing){if(existing.email!==email||existing.enabled!==1)fail(403,'Account unavailable');await (await saveKeyStatement(env,existing.id,'device',key)).run();return json({ok:true,email,device_key:key,upload_key:await uploadKey(key)});}
  const ip=req.headers.get('CF-Connecting-IP');if(!ip)fail(503,'Signup unavailable outside Cloudflare');
  const day=new Date().toISOString().slice(0,10),bucket='ip:'+await hash(env.ADMIN_KEY+':'+day+':'+ip),global='global:'+day;
  // Retain only recent rate limit records; keep new account volume bounded.
@@ -57,6 +58,7 @@ async function signup(req,env){
  const inserted=await stmt(env,'INSERT INTO self_accounts(id,email,key_hash,upload_hash) SELECT ?,?,?,? WHERE (SELECT COUNT(*) FROM self_accounts)<500 ON CONFLICT(key_hash) DO NOTHING',id,email,kh,uh).run();
  const account=await stmt(env,'SELECT id,email,enabled FROM self_accounts WHERE key_hash=?',kh).first();
  if(!account||account.email!==email||account.enabled!==1)fail(429,'Account capacity reached');
+ await (await saveKeyStatement(env,account.id,'device',key)).run();
  return json({ok:true,email,device_key:key,upload_key:await uploadKey(key)},inserted.meta.changes?201:200);
 }
 function creds(req,web=false){if(web){try{const a=req.headers.get('Authorization')||'';if(!a.startsWith('Basic ')||a.length>2048)return [];const s=atob(a.slice(6)),i=s.indexOf(':');if(i<1)return [];return [s.slice(0,i),s.slice(i+1)]}catch{return []}}return [req.headers.get('x-login-email'),req.headers.get('x-device-key')];}
@@ -89,11 +91,13 @@ async function settings(env,a,d){const m=normalizeMethod(d.method),num=String(d.
 async function review(env,a,d){const m=normalizeMethod(d.method),t=txid(d.txid),decision=d.decision,ref=String(d.reference||'').trim();if(!['verified','rejected'].includes(decision)||d.confirmed!=='yes'||ref.length<3||ref.length>160)fail(422,'Confirm comparison with official payment record');const r=await stmt(env,"UPDATE self_payments SET status=?,reference=?,reviewed_at=CURRENT_TIMESTAMP WHERE account_id=? AND method=? AND txid=? AND status='pending_review'",decision,ref,a.id,m,t).run();if(r.meta.changes!==1)fail(409,'Report missing or already reviewed');}
 async function sms(req,env){const a=await uploader(req,env),d=await data(req),m=normalizeMethod(d.method),t=txid(d.txid),p=amount(d.amount);const r=await env.DB.batch([stmt(env,'INSERT OR IGNORE INTO self_payments(account_id,method,txid,amount_paisa) VALUES(?,?,?,?)',a.id,m,t,p),stmt(env,'SELECT amount_paisa,status FROM self_payments WHERE account_id=? AND method=? AND txid=?',a.id,m,t)]);const row=r[1].results[0];if(!row||row.amount_paisa!==p)fail(409,'Conflicting payment report');return json({ok:true,success:true,duplicate:r[0].meta.changes===0,payment_status:row.status});}
 async function botSettings(env,a,d){
+ await setup(env);
  if(d.action==='disable'){await stmt(env,'UPDATE self_bot_keys SET enabled=0 WHERE account_id=?',a.id).run();return {ok:true,bot_enabled:false};}
- if(d.action!=='rotate')fail(422,'Invalid bot action');
+ if(!['create','rotate','enable'].includes(d.action))fail(422,'Invalid bot action');
  const key='b1_'+random();
- await stmt(env,'INSERT INTO self_bot_keys(account_id,key_hash,enabled) VALUES(?,?,1) ON CONFLICT(account_id) DO UPDATE SET key_hash=excluded.key_hash,enabled=1',a.id,await hash(key)).run();
- return {ok:true,bot_enabled:true,bot_key:key};
+ await env.DB.batch([stmt(env,'INSERT INTO self_bot_keys(account_id,key_hash,enabled) VALUES(?,?,1) ON CONFLICT(account_id) DO UPDATE SET enabled=1',a.id,await hash(key)),await saveKeyStatement(env,a.id,'bot',key)]);
+ const saved=await readSavedKey(env,a,'bot');
+ return {ok:true,bot_enabled:true,...(saved?{bot_key:saved}:{key_already_exists:true})};
 }
 async function botAuth(req,env){
  const k=req.headers.get('x-bot-key')||'';if(!botPattern.test(k))fail(401,'Invalid bot key');
@@ -150,7 +154,7 @@ async function signupPassword(req,env,e,p,name=''){
  const limits=await env.DB.batch([stmt(env,"DELETE FROM self_signup_limits WHERE day < date('now','-2 days')"),stmt(env,'INSERT INTO self_signup_limits(bucket,count,day) VALUES(?,1,?) ON CONFLICT(bucket) DO UPDATE SET count=count+1 WHERE count<5',bucket,day),stmt(env,'INSERT INTO self_signup_limits(bucket,count,day) VALUES(?,1,?) ON CONFLICT(bucket) DO UPDATE SET count=count+1 WHERE count<50',global,day)]);
  if(limits[1].meta.changes!==1||limits[2].meta.changes!==1)fail(429,'Daily registration limit reached');
  try{
- await env.DB.batch([name?stmt(env,'INSERT INTO self_accounts(id,email,key_hash,upload_hash) SELECT ?,?,?,? WHERE (SELECT COUNT(*) FROM self_accounts)<500',id,e,kh,uh):stmt(env,'INSERT INTO self_accounts(id,email,key_hash,upload_hash) SELECT ?,?,?,? WHERE (SELECT COUNT(*) FROM self_accounts)<500 AND NOT EXISTS(SELECT 1 FROM self_accounts WHERE email=?)',id,e,kh,uh,e),name?stmt(env,'INSERT INTO self_named_passwords(email,account_name,account_id,salt,digest) VALUES(?,?,?,?,?)',e,name,id,salt,digest):stmt(env,'INSERT INTO self_web_passwords(email,account_id,salt,digest) VALUES(?,?,?,?)',e,id,salt,digest)]);
+ await env.DB.batch([name?stmt(env,'INSERT INTO self_accounts(id,email,key_hash,upload_hash) SELECT ?,?,?,? WHERE (SELECT COUNT(*) FROM self_accounts)<500',id,e,kh,uh):stmt(env,'INSERT INTO self_accounts(id,email,key_hash,upload_hash) SELECT ?,?,?,? WHERE (SELECT COUNT(*) FROM self_accounts)<500 AND NOT EXISTS(SELECT 1 FROM self_accounts WHERE email=?)',id,e,kh,uh,e),name?stmt(env,'INSERT INTO self_named_passwords(email,account_name,account_id,salt,digest) VALUES(?,?,?,?,?)',e,name,id,salt,digest):stmt(env,'INSERT INTO self_web_passwords(email,account_id,salt,digest) VALUES(?,?,?,?)',e,id,salt,digest),await saveKeyStatement(env,id,'device',key)]);
  }catch{fail(409,'Account exists or registration capacity reached');}
  return {a:{id,email:e,key_hash:kh},key};
 }
@@ -190,17 +194,19 @@ async function startSession(env,a,req){
 const unhex=s=>Uint8Array.from(s.match(/../g)||[],x=>parseInt(x,16));
 const tohex=a=>Array.from(new Uint8Array(a),x=>x.toString(16).padStart(2,'0')).join('');
 async function noticeKey(env){return crypto.subtle.importKey('raw',unhex(await hash('bazerbd-key-notice-v7:'+env.ADMIN_KEY)),{name:'AES-GCM'},false,['encrypt','decrypt']);}
-async function keyNoticeStatement(env,a,kind,key){
- const sh=await hash(a.session),iv=crypto.getRandomValues(new Uint8Array(12)),additionalData=enc.encode(sh+':'+a.id+':'+kind);
+async function saveKeyStatement(env,id,kind,key){
+ const iv=crypto.getRandomValues(new Uint8Array(12)),additionalData=enc.encode('saved:'+id+':'+kind);
  const cipher=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData},await noticeKey(env),enc.encode(key));
- return stmt(env,'INSERT INTO self_key_notices(session_hash,kind,account_id,iv,cipher,expires) VALUES(?,?,?,?,?,?) ON CONFLICT(session_hash,kind) DO UPDATE SET account_id=excluded.account_id,iv=excluded.iv,cipher=excluded.cipher,expires=excluded.expires',sh,kind,a.id,tohex(iv),tohex(cipher),Math.floor(Date.now()/1000)+600);
+ const kh=await hash(key);
+ const table=kind==='device'?'self_accounts':'self_bot_keys',column=kind==='device'?'id':'account_id';
+ return stmt(env,'INSERT INTO self_saved_keys(account_id,kind,iv,cipher) SELECT ?,?,?,? WHERE EXISTS(SELECT 1 FROM '+table+' WHERE '+column+'=? AND key_hash=?) ON CONFLICT(account_id,kind) DO NOTHING',id,kind,tohex(iv),tohex(cipher),id,kh);
 }
-async function readKeyNotice(env,a,kind){
- const sh=await hash(a.session),row=await stmt(env,'SELECT iv,cipher FROM self_key_notices WHERE session_hash=? AND kind=? AND account_id=? AND expires>?',sh,kind,a.id,Math.floor(Date.now()/1000)).first();
+async function readSavedKey(env,a,kind){
+ const row=await stmt(env,'SELECT iv,cipher FROM self_saved_keys WHERE account_id=? AND kind=?',a.id,kind).first();
  if(!row)return '';
  try{
- const key=new TextDecoder().decode(await crypto.subtle.decrypt({name:'AES-GCM',iv:unhex(row.iv),additionalData:enc.encode(sh+':'+a.id+':'+kind)},await noticeKey(env),unhex(row.cipher)));
- const active=kind==='device'?await stmt(env,'SELECT key_hash FROM self_accounts WHERE id=? AND enabled=1',a.id).first():await stmt(env,'SELECT key_hash FROM self_bot_keys WHERE account_id=? AND enabled=1',a.id).first();
+ const key=new TextDecoder().decode(await crypto.subtle.decrypt({name:'AES-GCM',iv:unhex(row.iv),additionalData:enc.encode('saved:'+a.id+':'+kind)},await noticeKey(env),unhex(row.cipher)));
+ const active=kind==='device'?await stmt(env,'SELECT key_hash FROM self_accounts WHERE id=? AND enabled=1',a.id).first():await stmt(env,'SELECT key_hash FROM self_bot_keys WHERE account_id=?',a.id).first();
  return active&&equal(await hash(key),active.key_hash)?key:'';
  }catch{return '';}
 }
@@ -238,9 +244,9 @@ function userPage(s,token,u,newBotKey='',newDevice='',hasPassword=false){
  const q=esc((u.searchParams.get('q')||'').slice(0,64));
  const href='/account?view='+view+'&amp;range='+range+'&amp;q='+encodeURIComponent(u.searchParams.get('q')||'')+'&amp;page=';
  const history='<section class="card"><div class="sectionhead"><h2>'+(view==='home'?'Recent Transactions':'Transactions')+'</h2><a href="/account?view=transactions&amp;range=all">View all</a></div><form class="filters" method="get" action="/account"><input type="hidden" name="view" value="'+view+'"><label>Period<select name="range">'+['today','7d','30d','all'].map(x=>'<option '+(x===range?'selected':'')+'>'+x+'</option>').join('')+'</select></label><label>TXID<input name="q" maxlength="64" value="'+q+'" placeholder="Search TXID"></label><button>Search</button></form>'+(reports||'<div class="empty">▤<b>No transactions recorded</b>Reports appear after your Android gateway syncs.</div>')+'<p class="note">Page '+(s.page+1)+' '+(s.page>0?'<a href="'+href+(s.page-1)+'">Previous</a> ':'')+(s.has_more?'<a href="'+href+(s.page+1)+'">Next</a>':'')+'</p></section>';
- const device='<section class="card"><h2>Device Authorization</h2><p class="muted">'+state+'</p><p>Sign in to the Android app with your account email and a separate device key.</p>'+(newDevice?'<p>Save this key privately. Refresh will not change it. It is visible in this session for 10 minutes.</p><span class="secret">'+esc(newDevice)+'</span>':'')+'<form method="post" action="/account/device">'+hidden+'<p class="note">Replacing the key revokes the previous device and upload key. Sync pending reports before replacing.</p><label class="inline"><input type="checkbox" name="confirm" value="yes" required> I understand the old device will disconnect.</label><p><button>Generate Device Key</button></p></form><a class="button secondary" href="/downloads/bazerbd-pay-accounts.apk">↓ Download Android APK</a></section>';
+ const device='<section class="card"><h2>Device Authorization</h2><p class="muted">'+state+'</p><p>Sign in to the Android app with your account email and a separate device key.</p>'+(newDevice?'<p>Your permanent Device Key. Keep it private. Refresh and login will not change it.</p><span class="secret">'+esc(newDevice)+'</span>':'')+'<form method="post" action="/account/device">'+hidden+'<p class="note">Your Device Key is permanent. If an older key is not displayed, enter your previously saved key to restore its display without changing it.</p><input name="existing_key" type="password" placeholder="Previously saved Device Key" autocomplete="off"><p><button>Show / save existing key</button></p></form><a class="button secondary" href="/downloads/bazerbd-pay-accounts.apk">↓ Download Android APK</a></section>';
  const profile='<section class="card"><h2>My profile</h2><p>'+esc(s.email)+'</p><p class="note">Email ownership is not verified. Website password and app key are separate. Email recovery is unavailable.</p>'+logout+'</section>'+(!hasPassword?'<section class="card"><h2>Set website password</h2><form method="post" action="/account/password">'+hidden+'<input name="password" type="password" required minlength="12" maxlength="128" placeholder="New website password" autocomplete="new-password"><input name="confirm_password" type="password" required minlength="12" maxlength="128" placeholder="Confirm password" autocomplete="new-password"><button>Save password</button></form></section>':'')+device;
- const api='<section class="card"><div class="sectionhead"><h2>Bot API</h2><span class="badge '+(s.bot_enabled?'':'off')+'">'+(s.bot_enabled?'Enabled':'Disabled')+'</span></div>'+(newBotKey?'<p>Copy this key privately. Refresh will not change it. It is visible in this session for 10 minutes.</p><span class="secret">'+esc(newBotKey)+'</span>':'')+'<form method="post" action="/account/bot">'+hidden+'<button name="action" value="rotate">Generate / rotate key</button> <button class="secondary" name="action" value="disable">Disable</button></form></section><section class="card"><h2>Developer API</h2><p>Use your Bot API key in the <code>x-bot-key</code> request header.</p><small>List enabled payment methods</small><span class="apicode">GET '+esc(u.origin)+'/api/self/bot/methods</span><small>Claim a reviewed payment for an order</small><span class="apicode">POST '+esc(u.origin)+'/api/self/bot/claim</span><p class="note">JSON fields: order_id, method, txid, amount (BDT). The same reviewed payment cannot be claimed for two orders. Integrate these endpoints once into your bot. Credit orders idempotently.</p><div class="notice">SMS alone is not proof of payment. Claims require independent review of official records.</div></section>';
+ const api='<section class="card"><div class="sectionhead"><h2>Bot API</h2><span class="badge '+(s.bot_enabled?'':'off')+'">'+(s.bot_enabled?'Enabled':'Disabled')+'</span></div>'+(newBotKey?'<p>Your permanent Bot API Key. Keep it private.</p><span class="secret">'+esc(newBotKey)+'</span>':'')+'<form method="post" action="/account/bot">'+hidden+'<button name="action" value="create">Create / enable API key</button> <button class="secondary" name="action" value="disable">Disable</button></form><form method="post" action="/account/bot">'+hidden+'<p class="note">Existing key not visible? Enter your saved Bot API Key to restore its display.</p><input type="password" name="existing_key" autocomplete="off" placeholder="Previously saved Bot API Key"><button class="secondary">Save existing key</button></form></section><section class="card"><h2>Developer API</h2><p>Use your Bot API key in the <code>x-bot-key</code> request header.</p><small>List enabled payment methods</small><span class="apicode">GET '+esc(u.origin)+'/api/self/bot/methods</span><small>Claim a reviewed payment for an order</small><span class="apicode">POST '+esc(u.origin)+'/api/self/bot/claim</span><p class="note">JSON fields: order_id, method, txid, amount (BDT). The same reviewed payment cannot be claimed for two orders. Integrate these endpoints once into your bot. Credit orders idempotently.</p><div class="notice">SMS alone is not proof of payment. Claims require independent review of official records.</div></section>';
  const heading='<div class="sectionhead"><h1>'+({home:'Dashboard',wallets:'Payment methods',analytics:'Analytics',transactions:'Transaction history',devices:'Manage devices',api:'Developer API',profile:'My profile'}[view])+'</h1>'+(['home','analytics','transactions'].includes(view)?filter:'')+'</div>';
  const welcome='<section class="welcome"><h2>Welcome to BazerBD Pay</h2><p class="muted">Your payment workspace</p><div class="statusline"><b>Payment methods</b><span>'+methodsEnabled+' / 3 active</span></div><p class="note">'+state+'</p><div class="setup-row"><a href="/account?view=wallets">Payment settings</a><a href="/account?view=devices">Connect Android</a><a href="/account?view=api">Bot API</a></div></section>';
  const content=heading+(view==='wallets'?'<div class="wallets">'+wallets+'</div>':view==='devices'?device:view==='api'?api:view==='profile'?profile:view==='transactions'?history:(view==='home'?welcome:'')+'<div class="metrics">'+metrics+'</div>'+history);
@@ -262,7 +268,7 @@ async function webRoute(req,env,u){
    if(reg){const pw=passwordInput(password);if(pw!==d.confirm_password)fail(422,'Passwords do not match');const created=await signupPassword(req,env,e,pw,name);a=created.a;newKey=created.key;}
    else a=await loginPassword(req,env,e,password,name);
    const se=await startSession(env,a,req);
-   if(reg){await (await keyNoticeStatement(env,se.account,'device',newKey)).run();return redirectPage('/account?view=devices',{'Set-Cookie':se.cookie});}
+   if(reg){return redirectPage('/account?view=devices',{'Set-Cookie':se.cookie});}
    return new Response(null,{status:303,headers:{...headers,'Set-Cookie':se.cookie,Location:'/account'}});
   }catch(e){return html(authPage(reg,e.status?e.message:'Account service unavailable'),e.status||503);}
  }
@@ -273,7 +279,7 @@ async function webRoute(req,env,u){
  const named=await stmt(env,'SELECT account_name FROM self_named_passwords WHERE account_id=?',a.id).first();
  if(p==='/account'&&v==='GET'){
   const view=u.searchParams.get('view'),s=await snapshot(env,a,u);s.account_name=named?.account_name||'';
-  return html(userPage(s,await webCsrf(env,a),u,view==='api'?await readKeyNotice(env,a,'bot'):'',['devices','profile'].includes(view)?await readKeyNotice(env,a,'device'):'',hasPassword));
+  return html(userPage(s,await webCsrf(env,a),u,view==='api'?await readSavedKey(env,a,'bot'):'',['devices','profile'].includes(view)?await readSavedKey(env,a,'device'):'',hasPassword));
  }
  if(v!=='POST')fail(405,'Method not allowed');
  formOrigin(req,u);const d=await data(req);if(d.csrf!==await webCsrf(env,a))fail(403,'Invalid form token');
@@ -285,15 +291,20 @@ async function webRoute(req,env,u){
  if(p==='/account/review'){await review(env,a,d);return new Response(null,{status:303,headers:{...headers,Location:'/account?view=analytics'}});}
  if(p==='/account/password'){await setWebsitePassword(env,a,d);return new Response(null,{status:303,headers:{...headers,Location:'/account?view=profile'}});}
  if(p==='/account/device'){
-  if(!hasPassword)fail(409,'Set a website password before replacing your device key');
-  if(d.confirm!=='yes')fail(422,'Confirm device key replacement');
-  const k=newDeviceKey();await env.DB.batch([stmt(env,'UPDATE self_accounts SET key_hash=?,upload_hash=? WHERE id=? AND enabled=1',await hash(k),await hash(await uploadKey(k)),a.id),await keyNoticeStatement(env,a,'device',k)]);
+  // Existing device authorization never changes on repeated requests.
+  if(d.existing_key){
+   const key=String(d.existing_key);
+   if(!keyPattern.test(key)||!equal(await hash(key),a.key_hash))fail(403,'Key does not match your existing device');
+   await (await saveKeyStatement(env,a.id,'device',key)).run();
+  }
   return redirectPage('/account?view=devices');
  }
  if(p==='/account/bot'){
-  if(d.action==='disable'){await env.DB.batch([stmt(env,'UPDATE self_bot_keys SET enabled=0 WHERE account_id=?',a.id),stmt(env,'DELETE FROM self_key_notices WHERE account_id=? AND kind=?',a.id,'bot')]);}
-  else if(d.action==='rotate'){const k='b1_'+random();await env.DB.batch([stmt(env,'INSERT INTO self_bot_keys(account_id,key_hash,enabled) VALUES(?,?,1) ON CONFLICT(account_id) DO UPDATE SET key_hash=excluded.key_hash,enabled=1',a.id,await hash(k)),await keyNoticeStatement(env,a,'bot',k)]);}
-  else fail(422,'Invalid bot action');
+  if(d.existing_key){
+   const key=String(d.existing_key),old=await stmt(env,'SELECT key_hash FROM self_bot_keys WHERE account_id=?',a.id).first();
+   if(!old||!botPattern.test(key)||!equal(await hash(key),old.key_hash))fail(403,'Key does not match your existing bot key');
+   await (await saveKeyStatement(env,a.id,'bot',key)).run();
+  }else await botSettings(env,a,d);
   return redirectPage('/account?view=api');
  }
  fail(404,'Not found');
