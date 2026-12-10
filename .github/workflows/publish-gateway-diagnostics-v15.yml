@@ -1,0 +1,51 @@
+name: Test and publish BazerBD Pay gateway diagnostics v15
+
+on:
+  push:
+    branches: [gateway-diagnostics-v15]
+    paths:
+      - 'cloudflare/accounts.js'
+      - 'cloudflare/accounts.test.mjs'
+      - '.github/workflows/publish-gateway-diagnostics-v15.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: bazerbd-gateway-diagnostics-v15
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  test-and-publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Check account API and website
+        run: |
+          node --check cloudflare/accounts.js
+          node --experimental-sqlite --test cloudflare/accounts.test.mjs
+      - name: Publish read-only gateway diagnostics
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch origin refs/heads/cloudflare-pay-v2:refs/remotes/origin/cloudflare-pay-v2
+          if git diff --quiet HEAD origin/cloudflare-pay-v2 -- cloudflare/accounts.js; then
+            echo "Dashboard already published"
+            exit 0
+          fi
+          git diff --quiet 7f777791b2631e69ac16fbba4be15cdd56cc1eff origin/cloudflare-pay-v2 -- cloudflare/accounts.js cloudflare/worker.js cloudflare/wrangler.jsonc
+          git worktree add --detach "$RUNNER_TEMP/production" origin/cloudflare-pay-v2
+          cp cloudflare/accounts.js "$RUNNER_TEMP/production/cloudflare/accounts.js"
+          cd "$RUNNER_TEMP/production"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add cloudflare/accounts.js
+          git commit -m "Publish tested BazerBD Pay gateway diagnostics v15"
+          git push origin HEAD:cloudflare-pay-v2

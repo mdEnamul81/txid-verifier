@@ -133,7 +133,17 @@ async function botAuth(req,env){
   const row=results[3].results[0];
   return row?{row,duplicate:results[1].meta.changes===0}:null;
  }
- async function botClaim(req,env,a){
+ // Read-only account-scoped diagnostics. This does not certify any payment.
+async function botGatewayStatus(env,a){
+ const device=await stmt(env,'SELECT last_seen FROM self_accounts WHERE id=?',a.id).first();
+ const counts=await stmt(env,"SELECT status,COUNT(*) AS count FROM self_payments WHERE account_id=? GROUP BY status",a.id).all();
+ const enabled=await stmt(env,'SELECT method FROM self_methods WHERE account_id=? AND enabled=1 ORDER BY method',a.id).all();
+ let configured=false;
+ try{const u=new URL(env.SETTLEMENT_VERIFIER_URL);configured=env.SETTLEMENT_VERIFIER_ACCOUNT_ID===a.id&&typeof env.SETTLEMENT_VERIFIER_SECRET==='string'&&env.SETTLEMENT_VERIFIER_SECRET.length>=32&&u.protocol==='https:'&&!u.username&&!u.password;}catch{}
+ const states=Object.fromEntries(counts.results.map(r=>[r.status,r.count]));
+ return json({ok:true,verification_mode:configured?'independent_source_configured':'independent_review_required',source_configured:configured,source_health:'not_tested',last_gateway_contact:device?.last_seen||null,enabled_methods:enabled.results.map(r=>r.method),reports:{pending_review:states.pending_review||0,verified:states.verified||0,rejected:states.rejected||0}});
+}
+async function botClaim(req,env,a){
  const d=await data(req),m=normalizeMethod(d.method),t=txid(d.txid),p=amount(d.amount),order=String(d.order_id||'').trim();
  if(!/^[a-zA-Z0-9_.:-]{1,100}$/.test(order))fail(422,'Invalid order ID');
  // Atomic claim only for an independently reviewed report and exact amount.
@@ -376,6 +386,7 @@ export async function accountRoute(req,env){
   if(p==='/api/mobile/dashboard'&&v==='GET'){const a=await auth(req,env);return json(await snapshot(env,a,u));}
   if(p==='/api/self/bot/settings'&&v==='POST'){const a=await auth(req,env);return json(await botSettings(env,a,await data(req)));}
   if(p==='/api/self/bot/methods'&&v==='GET'){const a=await botAuth(req,env);const m=await stmt(env,'SELECT method,account_number,account_type FROM self_methods WHERE account_id=? AND enabled=1 ORDER BY method',a.id).all();return json({ok:true,methods:m.results});}
+  if(p==='/api/self/bot/status'&&v==='GET'){const a=await botAuth(req,env);return await botGatewayStatus(env,a);}
   if(p==='/api/self/bot/claim'&&v==='POST'){const a=await botAuth(req,env);return await botClaim(req,env,a);}
   if(p==='/api/self/settings'&&v==='POST'){const a=await auth(req,env);await settings(env,a,await data(req));return json({ok:true});}
   if(p==='/api/self/review'&&v==='POST'){const a=await auth(req,env);await review(env,a,await data(req));return json({ok:true});}
