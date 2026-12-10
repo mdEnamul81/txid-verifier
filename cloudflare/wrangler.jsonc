@@ -15,5 +15,8 @@
     "directory": "./public",
     "binding": "APK_ASSETS",
     "run_worker_first": true
+  },
+  "vars": {
+    "SELF_SIGNUP": "enabled"
   }
 }

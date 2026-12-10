@@ -1,0 +1,142 @@
+// Self-service personal accounts. Email is a label, not a verified identity.
+const enc=new TextEncoder();
+const hash=async s=>Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',enc.encode(s))),v=>v.toString(16).padStart(2,'0')).join('');
+const random=()=>Array.from(crypto.getRandomValues(new Uint8Array(32)),v=>v.toString(16).padStart(2,'0')).join('');
+const uploadKey=async k=>'u1_'+await hash('bazerbd-account-upload:'+k);
+const stmt=(env,s,...v)=>v.length?env.DB.prepare(s).bind(...v):env.DB.prepare(s);
+const headers={'Cache-Control':'no-store','Referrer-Policy':'same-origin','X-Content-Type-Options':'nosniff','X-Frame-Options':'DENY','Content-Security-Policy':"default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"};
+const json=(v,status=200)=>Response.json(v,{status,headers});
+const html=(v,status=200,extra={})=>new Response(v,{status,headers:{...headers,...extra,'Content-Type':'text/html; charset=utf-8'}});
+const fail=(status,message)=>{throw Object.assign(new Error(message),{status})};
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const methods=['bkash','nagad','rocket'];
+const keyPattern=/^t1_[0-9a-f]{64}$/;
+const uploadPattern=/^u1_[0-9a-f]{64}$/;
+const botPattern=/^b1_[0-9a-f]{64}$/;
+const normalizeEmail=v=>{const s=String(v??'').trim().toLowerCase();if(s.length>254||!/^[-a-z0-9._+]+@[a-z0-9.-]+\.[a-z]{2,}$/i.test(s))fail(422,'Invalid email');return s;};
+const normalizeMethod=v=>{const m=String(v??'').toLowerCase().trim();if(!methods.includes(m))fail(422,'Invalid payment method');return m;};
+const txid=v=>{const s=String(v??'').trim().toUpperCase();if(!/^[A-Z0-9-]{4,64}$/.test(s))fail(422,'Invalid TXID');return s;};
+const amount=v=>{const s=String(v??'').trim();if(!/^\d{1,8}(\.\d{1,2})?$/.test(s))fail(422,'Invalid amount');const [a,b='']=s.split('.');const p=Number(a)*100+Number(b.padEnd(2,'0'));if(p<1||p>1000000000)fail(422,'Invalid amount');return p;};
+export const schema=[
+ "CREATE TABLE IF NOT EXISTS self_accounts(id TEXT PRIMARY KEY,email TEXT NOT NULL,key_hash TEXT NOT NULL UNIQUE,upload_hash TEXT NOT NULL UNIQUE,enabled INTEGER NOT NULL DEFAULT 1,created_at TEXT DEFAULT CURRENT_TIMESTAMP,last_seen TEXT)",
+ "CREATE TABLE IF NOT EXISTS self_payments(account_id TEXT NOT NULL REFERENCES self_accounts(id),method TEXT NOT NULL,txid TEXT NOT NULL,amount_paisa INTEGER NOT NULL CHECK(amount_paisa>0),status TEXT NOT NULL DEFAULT 'pending_review',reported_at TEXT DEFAULT CURRENT_TIMESTAMP,reference TEXT,reviewed_at TEXT,PRIMARY KEY(account_id,method,txid))",
+ "CREATE INDEX IF NOT EXISTS self_payments_time ON self_payments(account_id,reported_at DESC)",
+ "CREATE TABLE IF NOT EXISTS self_methods(account_id TEXT NOT NULL REFERENCES self_accounts(id),method TEXT NOT NULL,account_number TEXT NOT NULL DEFAULT '',account_type TEXT NOT NULL DEFAULT 'personal',enabled INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(account_id,method))",
+ "CREATE TABLE IF NOT EXISTS self_signup_limits(bucket TEXT PRIMARY KEY,count INTEGER NOT NULL,day TEXT NOT NULL)",
+ "CREATE TABLE IF NOT EXISTS self_bot_keys(account_id TEXT PRIMARY KEY REFERENCES self_accounts(id), key_hash TEXT NOT NULL UNIQUE, enabled INTEGER NOT NULL DEFAULT 0)",
+ "CREATE TABLE IF NOT EXISTS self_bot_claims(account_id TEXT NOT NULL REFERENCES self_accounts(id), order_id TEXT NOT NULL, method TEXT NOT NULL, txid TEXT NOT NULL, amount_paisa INTEGER NOT NULL, claimed_at TEXT DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(account_id,order_id), UNIQUE(account_id,method,txid))"
+];
+async function setup(env){await env.DB.batch(schema.map(s=>stmt(env,s)));}
+async function data(req){if(!req.body)fail(400,'Missing body');const reader=req.body.getReader();let n=0;const chunks=[];while(true){const {done,value}=await reader.read();if(done)break;n+=value.length;if(n>8192){await reader.cancel();fail(413,'Request too large')}chunks.push(value)}const b=new Uint8Array(n);let i=0;for(const c of chunks){b.set(c,i);i+=c.length;}const text=new TextDecoder().decode(b);if((req.headers.get('Content-Type')||'').startsWith('application/json')){let x;try{x=JSON.parse(text)}catch{fail(400,'Invalid JSON')}if(!x||typeof x!=='object'||Array.isArray(x))fail(400,'Invalid JSON');return x;}return Object.fromEntries(new URLSearchParams(text));}
+async function signup(req,env){
+ if(env.SELF_SIGNUP!=='enabled')fail(503,'Account registration is not enabled yet');
+ if(typeof env.ADMIN_KEY!=='string'||env.ADMIN_KEY.length<32)fail(503,'Account service not configured');
+ const d=await data(req),email=normalizeEmail(d.email),key=String(d.key||'');
+ if(!keyPattern.test(key))fail(422,'Invalid generated account key');
+ const kh=await hash(key),uh=await hash(await uploadKey(key));
+ await setup(env);
+ const existing=await stmt(env,'SELECT id,email,enabled FROM self_accounts WHERE key_hash=?',kh).first();
+ if(existing){if(existing.email!==email||existing.enabled!==1)fail(403,'Account unavailable');return json({ok:true,email,device_key:key,upload_key:await uploadKey(key)});}
+ const ip=req.headers.get('CF-Connecting-IP');if(!ip)fail(503,'Signup unavailable outside Cloudflare');
+ const day=new Date().toISOString().slice(0,10),bucket='ip:'+await hash(env.ADMIN_KEY+':'+day+':'+ip),global='global:'+day;
+ // Retain only recent rate limit records; keep new account volume bounded.
+ const result=await env.DB.batch([
+ stmt(env,"DELETE FROM self_signup_limits WHERE day < date('now','-2 days')"),
+ stmt(env,'INSERT INTO self_signup_limits(bucket,count,day) VALUES(?,1,?) ON CONFLICT(bucket) DO UPDATE SET count=count+1 WHERE count<5',bucket,day),
+ stmt(env,'INSERT INTO self_signup_limits(bucket,count,day) VALUES(?,1,?) ON CONFLICT(bucket) DO UPDATE SET count=count+1 WHERE count<50',global,day)
+ ]);
+ if(result[1].meta.changes!==1||result[2].meta.changes!==1)fail(429,'Daily registration limit reached');
+ const id=crypto.randomUUID();
+ const inserted=await stmt(env,'INSERT INTO self_accounts(id,email,key_hash,upload_hash) SELECT ?,?,?,? WHERE (SELECT COUNT(*) FROM self_accounts)<500 ON CONFLICT(key_hash) DO NOTHING',id,email,kh,uh).run();
+ const account=await stmt(env,'SELECT id,email,enabled FROM self_accounts WHERE key_hash=?',kh).first();
+ if(!account||account.email!==email||account.enabled!==1)fail(429,'Account capacity reached');
+ return json({ok:true,email,device_key:key,upload_key:await uploadKey(key)},inserted.meta.changes?201:200);
+}
+function creds(req,web=false){if(web){try{const a=req.headers.get('Authorization')||'';if(!a.startsWith('Basic ')||a.length>2048)return [];const s=atob(a.slice(6)),i=s.indexOf(':');if(i<1)return [];return [s.slice(0,i),s.slice(i+1)]}catch{return []}}return [req.headers.get('x-login-email'),req.headers.get('x-device-key')];}
+async function auth(req,env,web=false){
+ const [raw,k]=creds(req,web);if(!keyPattern.test(k||''))fail(401,'Account email and Device Key required');
+ const e=normalizeEmail(raw);
+ const a=await stmt(env,'SELECT id,email,key_hash FROM self_accounts WHERE key_hash=? AND email=? AND enabled=1',await hash(k),e).first();
+ if(!a)fail(401,'Invalid account credentials');return {...a,key:k};
+}
+async function uploader(req,env){
+ const k=req.headers.get('x-device-key')||'';if(!uploadPattern.test(k))fail(401,'Invalid upload key');
+ const a=await stmt(env,'SELECT id FROM self_accounts WHERE upload_hash=? AND enabled=1',await hash(k)).first();
+ if(!a)fail(401,'Invalid upload key');
+ await stmt(env,'UPDATE self_accounts SET last_seen=CURRENT_TIMESTAMP WHERE id=?',a.id).run();return a;
+}
+async function snapshot(env,a,u){
+ const range=['today','7d','30d','all'].includes(u.searchParams.get('range'))?u.searchParams.get('range'):'today';
+ const period={today:"date(reported_at,'+6 hours')=date('now','+6 hours')",'7d':"date(reported_at,'+6 hours')>=date('now','+6 hours','-6 days')",'30d':"date(reported_at,'+6 hours')>=date('now','+6 hours','-29 days')",all:'1=1'}[range];
+ const page=Number(u.searchParams.get('page')||0);if(!Number.isSafeInteger(page)||page<0||page>2000)fail(422,'Invalid page');
+ const q=(u.searchParams.get('q')||'').trim().toUpperCase().slice(0,64);
+ const totals=await stmt(env,"SELECT COUNT(*) AS total,COALESCE(SUM(CASE WHEN status='verified' THEN amount_paisa ELSE 0 END),0) AS volume,COALESCE(SUM(CASE WHEN status='verified' THEN 1 ELSE 0 END),0) AS verified,COALESCE(SUM(CASE WHEN status='pending_review' THEN 1 ELSE 0 END),0) AS pending FROM self_payments WHERE account_id=? AND "+period,a.id).first();
+ const p=await stmt(env,'SELECT method,txid,amount_paisa,status,reported_at FROM self_payments WHERE account_id=? AND '+period+(q?' AND txid=?':'')+' ORDER BY reported_at DESC,method,txid LIMIT 51 OFFSET ?',...(q?[a.id,q,page*50]:[a.id,page*50])).all();
+ const m=await stmt(env,'SELECT method,account_number,account_type,enabled FROM self_methods WHERE account_id=?',a.id).all();
+ const bot=await stmt(env,'SELECT enabled FROM self_bot_keys WHERE account_id=?',a.id).first();
+ return {ok:true,bot_enabled:bot?.enabled===1,account_type:'personal_account',email:a.email,upload_key:await uploadKey(a.key),totals,payments:p.results.slice(0,50),has_more:p.results.length>50,page,range,methods:methods.map(method=>m.results.find(x=>x.method===method)||{method,account_number:'',account_type:'personal',enabled:0})};
+}
+async function settings(env,a,d){const m=normalizeMethod(d.method),num=String(d.account_number||'').trim(),type=d.account_type,enabled=String(d.enabled)==='1'?1:0;if(!['personal','merchant'].includes(type))fail(422,'Invalid account type');const pattern=m==='rocket'?/^01[0-9]{9,10}$/:/^01[0-9]{9}$/;if((num&&!pattern.test(num))||(enabled&&!num))fail(422,'Enter valid account number');await stmt(env,'INSERT INTO self_methods(account_id,method,account_number,account_type,enabled) VALUES(?,?,?,?,?) ON CONFLICT(account_id,method) DO UPDATE SET account_number=excluded.account_number,account_type=excluded.account_type,enabled=excluded.enabled',a.id,m,num,type,enabled).run();}
+async function review(env,a,d){const m=normalizeMethod(d.method),t=txid(d.txid),decision=d.decision,ref=String(d.reference||'').trim();if(!['verified','rejected'].includes(decision)||d.confirmed!=='yes'||ref.length<3||ref.length>160)fail(422,'Confirm comparison with official payment record');const r=await stmt(env,"UPDATE self_payments SET status=?,reference=?,reviewed_at=CURRENT_TIMESTAMP WHERE account_id=? AND method=? AND txid=? AND status='pending_review'",decision,ref,a.id,m,t).run();if(r.meta.changes!==1)fail(409,'Report missing or already reviewed');}
+async function sms(req,env){const a=await uploader(req,env),d=await data(req),m=normalizeMethod(d.method),t=txid(d.txid),p=amount(d.amount);const r=await env.DB.batch([stmt(env,'INSERT OR IGNORE INTO self_payments(account_id,method,txid,amount_paisa) VALUES(?,?,?,?)',a.id,m,t,p),stmt(env,'SELECT amount_paisa,status FROM self_payments WHERE account_id=? AND method=? AND txid=?',a.id,m,t)]);const row=r[1].results[0];if(!row||row.amount_paisa!==p)fail(409,'Conflicting payment report');return json({ok:true,success:true,duplicate:r[0].meta.changes===0,payment_status:row.status});}
+async function botSettings(env,a,d){
+ if(d.action==='disable'){await stmt(env,'UPDATE self_bot_keys SET enabled=0 WHERE account_id=?',a.id).run();return {ok:true,bot_enabled:false};}
+ if(d.action!=='rotate')fail(422,'Invalid bot action');
+ const key='b1_'+random();
+ await stmt(env,'INSERT INTO self_bot_keys(account_id,key_hash,enabled) VALUES(?,?,1) ON CONFLICT(account_id) DO UPDATE SET key_hash=excluded.key_hash,enabled=1',a.id,await hash(key)).run();
+ return {ok:true,bot_enabled:true,bot_key:key};
+}
+async function botAuth(req,env){
+ const k=req.headers.get('x-bot-key')||'';if(!botPattern.test(k))fail(401,'Invalid bot key');
+ const a=await stmt(env,'SELECT b.account_id AS id FROM self_bot_keys b JOIN self_accounts a ON a.id=b.account_id WHERE b.key_hash=? AND b.enabled=1 AND a.enabled=1',await hash(k)).first();
+ if(!a)fail(401,'Invalid bot key');return a;
+}
+async function botClaim(req,env,a){
+ const d=await data(req),m=normalizeMethod(d.method),t=txid(d.txid),p=amount(d.amount),order=String(d.order_id||'').trim();
+ if(!/^[a-zA-Z0-9_.:-]{1,100}$/.test(order))fail(422,'Invalid order ID');
+ // Atomic claim only for an independently reviewed report and exact amount.
+ // Retrying same order returns the same claim; a second order cannot consume it.
+ const results=await env.DB.batch([
+ stmt(env,"INSERT OR IGNORE INTO self_bot_claims(account_id,order_id,method,txid,amount_paisa) SELECT account_id,?,method,txid,amount_paisa FROM self_payments WHERE account_id=? AND method=? AND txid=? AND amount_paisa=? AND status='verified'",order,a.id,m,t,p),
+ stmt(env,'SELECT order_id,method,txid,amount_paisa,claimed_at FROM self_bot_claims WHERE account_id=? AND order_id=?',a.id,order)
+ ]);
+ const row=results[1].results[0];
+ if(!row)fail(409,'Payment not reviewed, amount mismatch, or already claimed');
+ if(row.method!==m||row.txid!==t||row.amount_paisa!==p)fail(409,'Order already bound to another payment');
+ return json({ok:true,claim:row,duplicate:results[0].meta.changes===0,verification:'owner_reviewed',notice:'Apply credit idempotently in your bot database only after confirming the order belongs to the intended user.'});
+}
+async function csrf(env,a){return hash(env.ADMIN_KEY+':self-form:'+a.key_hash);}
+function webPage(s,token){
+ const money=v=>'৳'+(Number(v||0)/100).toFixed(2);
+ const cards=[['Verified volume',money(s.totals.volume)],['Verified',s.totals.verified],['Pending',s.totals.pending],['SMS reports',s.totals.total]].map(([l,v])=>'<article><small>'+esc(l)+'</small><h2>'+esc(v)+'</h2></article>').join('');
+ const hidden='<input type="hidden" name="csrf" value="'+esc(token)+'">';
+ const settings=s.methods.map(m=>'<form method="post" action="/account/settings">'+hidden+'<input type="hidden" name="method" value="'+esc(m.method)+'"><h3>'+esc(m.method.toUpperCase())+'</h3><input name="account_number" value="'+esc(m.account_number)+'" placeholder="Receiving number"><select name="account_type"><option value="personal" '+(m.account_type==='personal'?'selected':'')+'>Personal</option><option value="merchant" '+(m.account_type==='merchant'?'selected':'')+'>Merchant</option></select><select name="enabled"><option value="0" '+(!m.enabled?'selected':'')+'>OFF</option><option value="1" '+(m.enabled?'selected':'')+'>ON</option></select><button>Save</button></form>').join('');
+ const reports=s.payments.map(p=>'<article><b>'+esc(p.method.toUpperCase())+' · '+money(p.amount_paisa)+'</b><p>TXID: '+esc(p.txid)+' · '+esc(p.status)+'</p><small>'+esc(p.reported_at)+' UTC</small>'+(p.status==='pending_review'?'<details><summary>Review official record</summary><form method="post" action="/account/review">'+hidden+'<input type="hidden" name="method" value="'+esc(p.method)+'"><input type="hidden" name="txid" value="'+esc(p.txid)+'"><input name="reference" required placeholder="Official record reference"><label><input type="checkbox" name="confirmed" value="yes" required> Checked official record</label><select name="decision"><option value="verified">Verified</option><option value="rejected">Rejected</option></select><button>Save review</button></form></details>':'')+'</article>').join('');
+ return '<!doctype html><html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>BazerBD Pay Account</title><style>body{font:15px system-ui;background:#f5f6f8;color:#263140;margin:0}header,main{max-width:900px;margin:auto;padding:16px}header{font-size:24px;font-weight:700;background:white}article,form{background:white;border:1px solid #eadaca;border-radius:10px;padding:14px;margin:10px 0}input,select,button{font:inherit;border:1px solid #ccc;border-radius:6px;padding:9px;max-width:100%;box-sizing:border-box;margin:4px}button{background:#b95412;color:white;border:none}h2{margin:4px 0}small{color:#637080}a{color:#aa4d11}</style><header>BazerBD Pay · My account</header><main><p>'+esc(s.email)+' (email not verified)</p><p>Private account — only your own transaction reports.</p>'+cards+'<h2>Payment Settings</h2>'+settings+'<h2>Transaction History</h2><form method="get" action="/account"><select name="range">'+['today','7d','30d','all'].map(x=>'<option '+(x===s.range?'selected':'')+'>'+x+'</option>').join('')+'</select><input name="q" placeholder="Exact TXID"><button>Search</button></form>'+ (reports||'<p>No payment reports.</p>')+'<p>Page '+(s.page+1)+'</p>'+(s.page>0?'<a href="/account?range='+esc(s.range)+'&amp;page='+(s.page-1)+'">Previous</a> ':'')+(s.has_more?'<a href="/account?range='+esc(s.range)+'&amp;page='+(s.page+1)+'">Next</a>':'')+'<p>SMS is not proof of settlement. No automatic balance credit.</p></main></html>';
+}
+export async function accountRoute(req,env){
+ const u=new URL(req.url),p=u.pathname,v=req.method,k=req.headers.get('x-device-key')||'';
+ if(!p.startsWith('/api/self/')&&!p.startsWith('/account')&&!(p==='/api/mobile/dashboard'&&k.startsWith('t1_'))&&!((p==='/health'||p==='/api/sms')&&k.startsWith('u1_')))return null;
+ try{
+  if(p==='/api/self/status'&&v==='GET')return json({ok:true,registration_enabled:env.SELF_SIGNUP==='enabled',service:'BazerBD Pay Accounts',version:'3'});
+  if(p==='/api/self/signup'&&v==='POST')return await signup(req,env);
+  if(p==='/health'&&v==='GET'){await uploader(req,env);return json({ok:true,success:true,status:'online',database:'connected'});}
+  if(p==='/api/sms'&&v==='POST')return await sms(req,env);
+  if(p==='/api/mobile/dashboard'&&v==='GET'){const a=await auth(req,env);return json(await snapshot(env,a,u));}
+  if(p==='/api/self/bot/settings'&&v==='POST'){const a=await auth(req,env);return json(await botSettings(env,a,await data(req)));}
+  if(p==='/api/self/bot/methods'&&v==='GET'){const a=await botAuth(req,env);const m=await stmt(env,'SELECT method,account_number,account_type FROM self_methods WHERE account_id=? AND enabled=1 ORDER BY method',a.id).all();return json({ok:true,methods:m.results});}
+  if(p==='/api/self/bot/claim'&&v==='POST'){const a=await botAuth(req,env);return await botClaim(req,env,a);}
+  if(p==='/api/self/settings'&&v==='POST'){const a=await auth(req,env);await settings(env,a,await data(req));return json({ok:true});}
+  if(p==='/api/self/review'&&v==='POST'){const a=await auth(req,env);await review(env,a,await data(req));return json({ok:true});}
+  if(['/account','/account/settings','/account/review'].includes(p)){
+   let a;try{a=await auth(req,env,true)}catch(e){if(e.status!==401&&e.status!==422)throw e;return html('<h1>Account login</h1><p>Use your registered email and generated Account Device Key. Create an account in the Android app first.</p>',401,{'WWW-Authenticate':'Basic realm="BazerBD Personal Account", charset="UTF-8"'});}
+   if(p==='/account'&&v==='GET')return html(webPage(await snapshot(env,a,u),await csrf(env,a)));
+   if(v!=='POST'||p==='/account')fail(405,'Method not allowed');
+   if(req.headers.get('Origin')!==u.origin)fail(403,'Invalid origin');
+   const d=await data(req);if(d.csrf!==await csrf(env,a))fail(403,'Invalid form token');
+   if(p==='/account/settings')await settings(env,a,d);else await review(env,a,d);
+   return new Response(null,{status:303,headers:{...headers,Location:'/account'}});
+  }
+  fail(404,'Not found');
+ }catch(e){return json({ok:false,success:false,error:e.status?e.message:'Account service unavailable'},e.status||503);}
+}
