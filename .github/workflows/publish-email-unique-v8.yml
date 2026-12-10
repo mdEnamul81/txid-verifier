@@ -1,0 +1,51 @@
+name: Test and publish BazerBD Pay email uniqueness v8
+
+on:
+  push:
+    branches: [email-unique-v8]
+    paths:
+      - 'cloudflare/accounts.js'
+      - 'cloudflare/accounts.test.mjs'
+      - '.github/workflows/publish-email-unique-v8.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: bazerbd-email-unique-v8
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  test-and-publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Check account API and website
+        run: |
+          node --check cloudflare/accounts.js
+          node --experimental-sqlite --test cloudflare/accounts.test.mjs
+      - name: Publish verified dashboard only
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch origin refs/heads/cloudflare-pay-v2:refs/remotes/origin/cloudflare-pay-v2
+          if git diff --quiet HEAD origin/cloudflare-pay-v2 -- cloudflare/accounts.js; then
+            echo "Dashboard already published"
+            exit 0
+          fi
+          git diff --quiet e322dfc5c43057b8d8eb82126503bd43d965c935 origin/cloudflare-pay-v2 -- cloudflare/accounts.js cloudflare/worker.js cloudflare/wrangler.jsonc
+          git worktree add --detach "$RUNNER_TEMP/production" origin/cloudflare-pay-v2
+          cp cloudflare/accounts.js "$RUNNER_TEMP/production/cloudflare/accounts.js"
+          cd "$RUNNER_TEMP/production"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add cloudflare/accounts.js
+          git commit -m "Publish tested BazerBD Pay email uniqueness v8"
+          git push origin HEAD:cloudflare-pay-v2

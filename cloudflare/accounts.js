@@ -45,6 +45,7 @@ async function signup(req,env){
  await setup(env);
  const existing=await stmt(env,'SELECT id,email,enabled FROM self_accounts WHERE key_hash=?',kh).first();
  if(existing){if(existing.email!==email||existing.enabled!==1)fail(403,'Account unavailable');await (await saveKeyStatement(env,existing.id,'device',key)).run();return json({ok:true,email,device_key:key,upload_key:await uploadKey(key)});}
+ if(await stmt(env,'SELECT id FROM self_accounts WHERE email=? COLLATE NOCASE',email).first())fail(409,'This email is already registered. Sign in or use a different email.');
  const ip=req.headers.get('CF-Connecting-IP');if(!ip)fail(503,'Signup unavailable outside Cloudflare');
  const day=new Date().toISOString().slice(0,10),bucket='ip:'+await hash(env.ADMIN_KEY+':'+day+':'+ip),global='global:'+day;
  // Retain only recent rate limit records; keep new account volume bounded.
@@ -55,9 +56,10 @@ async function signup(req,env){
  ]);
  if(result[1].meta.changes!==1||result[2].meta.changes!==1)fail(429,'Daily registration limit reached');
  const id=crypto.randomUUID();
- const inserted=await stmt(env,'INSERT INTO self_accounts(id,email,key_hash,upload_hash) SELECT ?,?,?,? WHERE (SELECT COUNT(*) FROM self_accounts)<500 ON CONFLICT(key_hash) DO NOTHING',id,email,kh,uh).run();
+ const inserted=await stmt(env,'INSERT INTO self_accounts(id,email,key_hash,upload_hash) SELECT ?,?,?,? WHERE (SELECT COUNT(*) FROM self_accounts)<500 AND NOT EXISTS(SELECT 1 FROM self_accounts WHERE email=? COLLATE NOCASE) ON CONFLICT(key_hash) DO NOTHING',id,email,kh,uh,email).run();
  const account=await stmt(env,'SELECT id,email,enabled FROM self_accounts WHERE key_hash=?',kh).first();
- if(!account||account.email!==email||account.enabled!==1)fail(429,'Account capacity reached');
+ if(!account){if(await stmt(env,'SELECT id FROM self_accounts WHERE email=? COLLATE NOCASE',email).first())fail(409,'This email is already registered. Sign in or use a different email.');fail(429,'Account capacity reached');}
+ if(account.email!==email||account.enabled!==1)fail(403,'Account unavailable');
  await (await saveKeyStatement(env,account.id,'device',key)).run();
  return json({ok:true,email,device_key:key,upload_key:await uploadKey(key)},inserted.meta.changes?201:200);
 }
@@ -144,17 +146,16 @@ async function limitPassword(req,env){
  if(r[1].meta.changes!==1)fail(429,'Too many attempts. Try again later.');
 }
 function accountName(v){const n=String(v||'').trim().toLowerCase();if(n&&!/^[a-z0-9][a-z0-9_-]{1,31}$/.test(n))fail(422,'Account name must be 2–32 letters, digits, hyphens or underscores');return n;}
-async function signupPassword(req,env,e,p,name=''){
+async function signupPassword(req,env,e,p){
  if(env.SELF_SIGNUP!=='enabled')fail(503,'Account registration is not enabled yet');
  await limitPassword(req,env);
- if(name){if(await stmt(env,'SELECT account_id FROM self_named_passwords WHERE email=? AND account_name=?',e,name).first())fail(409,'This account name is already used with this email. Choose a different name.');}
- else if(await stmt(env,'SELECT id FROM self_accounts WHERE email=?',e).first())fail(409,'To create another account with this email, enter a new Account Name.');
+ if(await stmt(env,'SELECT id FROM self_accounts WHERE email=? COLLATE NOCASE',e).first())fail(409,'This email is already registered. Sign in or use a different email.');
  const salt=random().slice(0,32),digest=await passwordDigest(env,p,salt),key=newDeviceKey(),id=crypto.randomUUID(),kh=await hash(key),uh=await hash(await uploadKey(key));
  const ip=req.headers.get('CF-Connecting-IP'),day=new Date().toISOString().slice(0,10),bucket='ip:'+await hash(env.ADMIN_KEY+':'+day+':'+ip),global='global:'+day;
  const limits=await env.DB.batch([stmt(env,"DELETE FROM self_signup_limits WHERE day < date('now','-2 days')"),stmt(env,'INSERT INTO self_signup_limits(bucket,count,day) VALUES(?,1,?) ON CONFLICT(bucket) DO UPDATE SET count=count+1 WHERE count<5',bucket,day),stmt(env,'INSERT INTO self_signup_limits(bucket,count,day) VALUES(?,1,?) ON CONFLICT(bucket) DO UPDATE SET count=count+1 WHERE count<50',global,day)]);
  if(limits[1].meta.changes!==1||limits[2].meta.changes!==1)fail(429,'Daily registration limit reached');
  try{
- await env.DB.batch([name?stmt(env,'INSERT INTO self_accounts(id,email,key_hash,upload_hash) SELECT ?,?,?,? WHERE (SELECT COUNT(*) FROM self_accounts)<500',id,e,kh,uh):stmt(env,'INSERT INTO self_accounts(id,email,key_hash,upload_hash) SELECT ?,?,?,? WHERE (SELECT COUNT(*) FROM self_accounts)<500 AND NOT EXISTS(SELECT 1 FROM self_accounts WHERE email=?)',id,e,kh,uh,e),name?stmt(env,'INSERT INTO self_named_passwords(email,account_name,account_id,salt,digest) VALUES(?,?,?,?,?)',e,name,id,salt,digest):stmt(env,'INSERT INTO self_web_passwords(email,account_id,salt,digest) VALUES(?,?,?,?)',e,id,salt,digest),await saveKeyStatement(env,id,'device',key)]);
+ await env.DB.batch([stmt(env,'INSERT INTO self_accounts(id,email,key_hash,upload_hash) SELECT ?,?,?,? WHERE (SELECT COUNT(*) FROM self_accounts)<500 AND NOT EXISTS(SELECT 1 FROM self_accounts WHERE email=? COLLATE NOCASE)',id,e,kh,uh,e),stmt(env,'INSERT INTO self_web_passwords(email,account_id,salt,digest) VALUES(?,?,?,?)',e,id,salt,digest),await saveKeyStatement(env,id,'device',key)]);
  }catch{fail(409,'Account exists or registration capacity reached');}
  return {a:{id,email:e,key_hash:kh},key};
 }
@@ -218,7 +219,7 @@ const uiCss=`.auth{background:radial-gradient(ellipse at 20% 20%,#1b4665 0,trans
 function page(content,title='BazerBD Pay'){return '<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>'+esc(title)+'</title><style>'+css+uiCss+'</style>'+content+'</html>';}
 const brand='<div class="brand"><i>৳</i><div>Bazer<span>BD</span> Pay</div></div>';
 function authPage(register=false,error=''){
- return page('<div class="auth"><section class="login">'+brand+'<h1>'+(register?'Create your account':'Welcome back')+'</h1><p class="muted">'+(register?'Create your own website password. Connect your phone from Profile.':'Sign in to your payment account.')+'</p>'+(error?'<div class="error">'+esc(error)+'</div>':'')+'<form method="post" action="/account/'+(register?'register':'login')+'"><label>Account Email<input name="email" type="email" required maxlength="254" autocomplete="email" placeholder="you@gmail.com"></label><label>Account Name (optional)<input name="account_name" maxlength="32" placeholder="Leave blank for your original account"></label><p class="note">Use a different account name for each additional account with the same email. Enter that name at login.</p><label>Password<input name="password" type="password" required '+(register?'minlength="12" autocomplete="new-password"':'autocomplete="current-password"')+' maxlength="128" placeholder="'+(register?'Choose a strong password':'Enter your BazerBD password')+'"></label>'+(register?'<label>Confirm Password<input name="confirm_password" type="password" required minlength="12" maxlength="128" autocomplete="new-password" placeholder="Repeat password"></label><p class="note">Use at least 12 characters. Do not use your Gmail password. Email ownership is not verified; email recovery is not available.</p>':'<p class="note">Existing key-only account? Your old t1_ key still works until you set a separate website password in Profile.</p>')+'<button>'+(register?'Create Account':'Sign In')+'</button></form><p class="note">'+(register?'Already registered? <a href="/account/login">Sign in</a>':'New user? <a href="/account/register">Create an account</a>')+'</p><p class="note"><a href="/downloads/bazerbd-pay-accounts.apk">Download Android app</a></p></section></div>');
+ return page('<div class="auth"><section class="login">'+brand+'<h1>'+(register?'Create your account':'Welcome back')+'</h1><p class="muted">'+(register?'Create your own website password. Connect your phone from Profile.':'Sign in to your payment account.')+'</p>'+(error?'<div class="error">'+esc(error)+'</div>':'')+'<form method="post" action="/account/'+(register?'register':'login')+'"><label>Account Email<input name="email" type="email" required maxlength="254" autocomplete="email" placeholder="you@gmail.com"></label>'+(register?'<p class="note">One account per email address.</p>':'<details><summary>Previously created named account?</summary><label>Existing Account Name<input name="account_name" maxlength="32" placeholder="Only for older named accounts"></label></details>')+'<label>Password<input name="password" type="password" required '+(register?'minlength="12" autocomplete="new-password"':'autocomplete="current-password"')+' maxlength="128" placeholder="'+(register?'Choose a strong password':'Enter your BazerBD password')+'"></label>'+(register?'<label>Confirm Password<input name="confirm_password" type="password" required minlength="12" maxlength="128" autocomplete="new-password" placeholder="Repeat password"></label><p class="note">Use at least 12 characters. Do not use your Gmail password. Email ownership is not verified; email recovery is not available.</p>':'<p class="note">Existing key-only account? Your old t1_ key still works until you set a separate website password in Profile.</p>')+'<button>'+(register?'Create Account':'Sign In')+'</button></form><p class="note">'+(register?'Already registered? <a href="/account/login">Sign in</a>':'New user? <a href="/account/register">Create an account</a>')+'</p><p class="note"><a href="/downloads/bazerbd-pay-accounts.apk">Download Android app</a></p></section></div>');
 }
 function userPage(s,token,u,newBotKey='',newDevice='',hasPassword=false){
  const allowed=['home','wallets','analytics','transactions','devices','api','profile'];
@@ -261,11 +262,11 @@ async function webRoute(req,env,u){
   if(v!=='POST')fail(405,'Method not allowed');
   formOrigin(req,u);
   try{
-   const d=await data(req),e=normalizeEmail(d.email),password=String(d.password??d.key??''),name=accountName(d.account_name);
+   const d=await data(req),e=normalizeEmail(d.email),password=String(d.password??d.key??''),name=reg?'':accountName(d.account_name);
    if(!password||password.length>128||enc.encode(password).length>512)fail(422,'Enter your BazerBD password');
    await setup(env);
    let a,newKey='';
-   if(reg){const pw=passwordInput(password);if(pw!==d.confirm_password)fail(422,'Passwords do not match');const created=await signupPassword(req,env,e,pw,name);a=created.a;newKey=created.key;}
+   if(reg){const pw=passwordInput(password);if(pw!==d.confirm_password)fail(422,'Passwords do not match');const created=await signupPassword(req,env,e,pw);a=created.a;newKey=created.key;}
    else a=await loginPassword(req,env,e,password,name);
    const se=await startSession(env,a,req);
    if(reg){return redirectPage('/account?view=devices',{'Set-Cookie':se.cookie});}
