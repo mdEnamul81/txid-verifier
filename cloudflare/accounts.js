@@ -24,7 +24,8 @@ export const schema=[
  "CREATE TABLE IF NOT EXISTS self_methods(account_id TEXT NOT NULL REFERENCES self_accounts(id),method TEXT NOT NULL,account_number TEXT NOT NULL DEFAULT '',account_type TEXT NOT NULL DEFAULT 'personal',enabled INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(account_id,method))",
  "CREATE TABLE IF NOT EXISTS self_signup_limits(bucket TEXT PRIMARY KEY,count INTEGER NOT NULL,day TEXT NOT NULL)",
  "CREATE TABLE IF NOT EXISTS self_bot_keys(account_id TEXT PRIMARY KEY REFERENCES self_accounts(id), key_hash TEXT NOT NULL UNIQUE, enabled INTEGER NOT NULL DEFAULT 0)",
- "CREATE TABLE IF NOT EXISTS self_bot_claims(account_id TEXT NOT NULL REFERENCES self_accounts(id), order_id TEXT NOT NULL, method TEXT NOT NULL, txid TEXT NOT NULL, amount_paisa INTEGER NOT NULL, claimed_at TEXT DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(account_id,order_id), UNIQUE(account_id,method,txid))"
+ "CREATE TABLE IF NOT EXISTS self_bot_claims(account_id TEXT NOT NULL REFERENCES self_accounts(id), order_id TEXT NOT NULL, method TEXT NOT NULL, txid TEXT NOT NULL, amount_paisa INTEGER NOT NULL, claimed_at TEXT DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(account_id,order_id), UNIQUE(account_id,method,txid))",
+ "CREATE TABLE IF NOT EXISTS self_web_sessions(token_hash TEXT PRIMARY KEY,account_id TEXT NOT NULL REFERENCES self_accounts(id),expires INTEGER NOT NULL)"
 ];
 async function setup(env){await env.DB.batch(schema.map(s=>stmt(env,s)));}
 async function data(req){if(!req.body)fail(400,'Missing body');const reader=req.body.getReader();let n=0;const chunks=[];while(true){const {done,value}=await reader.read();if(done)break;n+=value.length;if(n>8192){await reader.cancel();fail(413,'Request too large')}chunks.push(value)}const b=new Uint8Array(n);let i=0;for(const c of chunks){b.set(c,i);i+=c.length;}const text=new TextDecoder().decode(b);if((req.headers.get('Content-Type')||'').startsWith('application/json')){let x;try{x=JSON.parse(text)}catch{fail(400,'Invalid JSON')}if(!x||typeof x!=='object'||Array.isArray(x))fail(400,'Invalid JSON');return x;}return Object.fromEntries(new URLSearchParams(text));}
@@ -74,7 +75,7 @@ async function snapshot(env,a,u){
  const p=await stmt(env,'SELECT method,txid,amount_paisa,status,reported_at FROM self_payments WHERE account_id=? AND '+period+(q?' AND txid=?':'')+' ORDER BY reported_at DESC,method,txid LIMIT 51 OFFSET ?',...(q?[a.id,q,page*50]:[a.id,page*50])).all();
  const m=await stmt(env,'SELECT method,account_number,account_type,enabled FROM self_methods WHERE account_id=?',a.id).all();
  const bot=await stmt(env,'SELECT enabled FROM self_bot_keys WHERE account_id=?',a.id).first();
- return {ok:true,bot_enabled:bot?.enabled===1,account_type:'personal_account',email:a.email,upload_key:await uploadKey(a.key),totals,payments:p.results.slice(0,50),has_more:p.results.length>50,page,range,methods:methods.map(method=>m.results.find(x=>x.method===method)||{method,account_number:'',account_type:'personal',enabled:0})};
+ return {ok:true,bot_enabled:bot?.enabled===1,account_type:'personal_account',email:a.email,...(a.key?{upload_key:await uploadKey(a.key)}:{}),totals,payments:p.results.slice(0,50),has_more:p.results.length>50,page,range,methods:methods.map(method=>m.results.find(x=>x.method===method)||{method,account_number:'',account_type:'personal',enabled:0})};
 }
 async function settings(env,a,d){const m=normalizeMethod(d.method),num=String(d.account_number||'').trim(),type=d.account_type,enabled=String(d.enabled)==='1'?1:0;if(!['personal','merchant'].includes(type))fail(422,'Invalid account type');const pattern=m==='rocket'?/^01[0-9]{9,10}$/:/^01[0-9]{9}$/;if((num&&!pattern.test(num))||(enabled&&!num))fail(422,'Enter valid account number');await stmt(env,'INSERT INTO self_methods(account_id,method,account_number,account_type,enabled) VALUES(?,?,?,?,?) ON CONFLICT(account_id,method) DO UPDATE SET account_number=excluded.account_number,account_type=excluded.account_type,enabled=excluded.enabled',a.id,m,num,type,enabled).run();}
 async function review(env,a,d){const m=normalizeMethod(d.method),t=txid(d.txid),decision=d.decision,ref=String(d.reference||'').trim();if(!['verified','rejected'].includes(decision)||d.confirmed!=='yes'||ref.length<3||ref.length>160)fail(422,'Confirm comparison with official payment record');const r=await stmt(env,"UPDATE self_payments SET status=?,reference=?,reviewed_at=CURRENT_TIMESTAMP WHERE account_id=? AND method=? AND txid=? AND status='pending_review'",decision,ref,a.id,m,t).run();if(r.meta.changes!==1)fail(409,'Report missing or already reviewed');}
@@ -114,6 +115,87 @@ function webPage(s,token){
  const reports=s.payments.map(p=>'<article><b>'+esc(p.method.toUpperCase())+' · '+money(p.amount_paisa)+'</b><p>TXID: '+esc(p.txid)+' · '+esc(p.status)+'</p><small>'+esc(p.reported_at)+' UTC</small>'+(p.status==='pending_review'?'<details><summary>Review official record</summary><form method="post" action="/account/review">'+hidden+'<input type="hidden" name="method" value="'+esc(p.method)+'"><input type="hidden" name="txid" value="'+esc(p.txid)+'"><input name="reference" required placeholder="Official record reference"><label><input type="checkbox" name="confirmed" value="yes" required> Checked official record</label><select name="decision"><option value="verified">Verified</option><option value="rejected">Rejected</option></select><button>Save review</button></form></details>':'')+'</article>').join('');
  return '<!doctype html><html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>BazerBD Pay Account</title><style>body{font:15px system-ui;background:#f5f6f8;color:#263140;margin:0}header,main{max-width:900px;margin:auto;padding:16px}header{font-size:24px;font-weight:700;background:white}article,form{background:white;border:1px solid #eadaca;border-radius:10px;padding:14px;margin:10px 0}input,select,button{font:inherit;border:1px solid #ccc;border-radius:6px;padding:9px;max-width:100%;box-sizing:border-box;margin:4px}button{background:#b95412;color:white;border:none}h2{margin:4px 0}small{color:#637080}a{color:#aa4d11}</style><header>BazerBD Pay · My account</header><main><p>'+esc(s.email)+' (email not verified)</p><p>Private account — only your own transaction reports.</p>'+cards+'<h2>Payment Settings</h2>'+settings+'<h2>Transaction History</h2><form method="get" action="/account"><select name="range">'+['today','7d','30d','all'].map(x=>'<option '+(x===s.range?'selected':'')+'>'+x+'</option>').join('')+'</select><input name="q" placeholder="Exact TXID"><button>Search</button></form>'+ (reports||'<p>No payment reports.</p>')+'<p>Page '+(s.page+1)+'</p>'+(s.page>0?'<a href="/account?range='+esc(s.range)+'&amp;page='+(s.page-1)+'">Previous</a> ':'')+(s.has_more?'<a href="/account?range='+esc(s.range)+'&amp;page='+(s.page+1)+'">Next</a>':'')+'<p>SMS is not proof of settlement. No automatic balance credit.</p></main></html>';
 }
+const cookieName='__Host-bazerbd';
+const sessionToken=req=>{const v=(req.headers.get('Cookie')||'').split(';').map(s=>s.trim()).find(s=>s.startsWith(cookieName+'='))?.slice(cookieName.length+1)||'';return /^[a-f0-9]{64}$/.test(v)?v:'';};
+async function session(req,env){
+ const token=sessionToken(req);if(!token)return null;
+ const a=await stmt(env,'SELECT a.id,a.email,a.key_hash FROM self_web_sessions s JOIN self_accounts a ON a.id=s.account_id WHERE s.token_hash=? AND s.expires>? AND a.enabled=1',await hash(token),Math.floor(Date.now()/1000)).first();
+ return a?{...a,session:token}:null;
+}
+async function startSession(env,a,req){
+ const token=random(),old=sessionToken(req),now=Math.floor(Date.now()/1000);
+ await setup(env);
+ const work=[stmt(env,'DELETE FROM self_web_sessions WHERE expires<=?',now)];
+ if(old)work.push(stmt(env,'DELETE FROM self_web_sessions WHERE token_hash=?',await hash(old)));
+ work.push(stmt(env,'INSERT INTO self_web_sessions(token_hash,account_id,expires) VALUES(?,?,?)',await hash(token),a.id,now+43200));
+ await env.DB.batch(work);
+ return {cookie:cookieName+'='+token+'; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=43200',account:{...a,session:token}};
+}
+const formOrigin=(req,u)=>{if(req.headers.get('Origin')!==u.origin)fail(403,'Invalid form origin');};
+async function webCsrf(env,a){return hash(env.ADMIN_KEY+':web-session:'+a.session);}
+const css=`*{box-sizing:border-box}body{margin:0;font:15px system-ui,sans-serif;color:#25364a;background:#f5f7fb}a{color:#1476bb;text-decoration:none}button,input,select{font:inherit;border-radius:9px}button,.button{display:inline-flex;justify-content:center;align-items:center;background:#e86e20;color:white;border:0;padding:12px 17px;font-weight:650;cursor:pointer}input:not([type=checkbox]),select{width:100%;padding:12px;border:1px solid #dce2ea;background:#fff;color:#25364a;margin:6px 0 12px}label{font-size:13px;font-weight:550}small,.muted{color:#64748b}h1,h2,h3,p{margin:0 0 12px}h1{font-size:25px}h2{font-size:19px}h3{font-size:16px}.auth{min-height:100vh;display:grid;place-items:center;padding:20px;background:radial-gradient(ellipse at 0% 0%,#284b62,transparent 65%),radial-gradient(ellipse at 100% 100%,#5a301d,transparent 60%),#101b2a}.login{width:100%;max-width:420px;background:#fff;padding:26px;border-radius:24px;box-shadow:0 25px 80px #0005}.login button,.login .button{width:100%}.brand{display:flex;gap:10px;align-items:center;font-weight:800;font-size:21px;margin-bottom:24px}.brand i{display:grid;place-items:center;width:38px;height:38px;background:#e86e20;color:white;border-radius:12px;font-style:normal}.brand span{color:#e86e20}.error{border:1px solid #f4c5b7;background:#fff1ec;color:#a33a21;padding:10px;border-radius:8px;margin-bottom:12px}.secret{display:block;overflow-wrap:anywhere;padding:12px;background:#fff1e7;border:1px dashed #dc9f6e;border-radius:9px;user-select:all;font:14px monospace;color:#59351c}.shell{display:grid;grid-template-columns:235px minmax(0,1fr);min-height:100vh}aside{background:white;border-right:1px solid #e3e9f0;padding:22px;position:sticky;top:0;height:100vh}nav{display:grid;gap:6px}nav a{padding:12px;border-radius:9px;color:#334155}nav a.active{background:#fff0e5;color:#b95112;font-weight:700}main{padding:24px;max-width:1200px;width:100%;margin:auto}header{display:flex;justify-content:space-between;align-items:center;margin-bottom:16px;gap:8px;flex-wrap:wrap}.welcome{padding:20px;border-radius:16px;background:linear-gradient(110deg,#fff0e5,#fffaf6);border:1px solid #f0d7c3;margin-bottom:16px}.metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin:16px 0}.metric,.card{background:white;border:1px solid #e4e9ef;border-radius:15px;padding:17px;margin:0 0 12px;overflow:hidden}.metric{border-top:3px solid var(--accent);min-width:0}.metric b{display:block;font-size:23px;overflow-wrap:anywhere;margin:7px 0}.metric small{font-size:12px}.barrow{display:grid;grid-template-columns:70px 1fr 36px;gap:10px;align-items:center;margin:12px 0}.track{height:9px;background:#edf1f5;border-radius:8px;overflow:hidden}.fill{height:100%;border-radius:8px}.wallets{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}.badge{font-size:12px;background:#e7f6ef;color:#08714b;border-radius:20px;padding:5px 9px}.off{background:#f0f1f3;color:#596579}.filters{display:flex;gap:8px;align-items:end;flex-wrap:wrap}.filters label{flex:1;min-width:110px}.filters input,.filters select{margin-bottom:0}.report{border-top:1px solid #e8ecf0;padding:14px 0}.reporthead{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap}.report p{overflow-wrap:anywhere}.bottom{display:none}.note{font-size:12px;color:#68768a;margin-top:12px}.inline{display:inline-flex;align-items:center;gap:6px}.secondary{background:#eff3f7;color:#34465b}.linkbutton{border:1px solid #dce2ea;background:white;color:#1476bb}.navlogout{margin-top:18px}.navlogout button{width:100%}@media(max-width:800px){.shell{display:block}aside{display:none}main{padding:16px 12px 85px}.metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.wallets{grid-template-columns:1fr}.bottom{display:flex;position:fixed;bottom:0;left:0;right:0;background:white;border-top:1px solid #e2e8f0;justify-content:space-around;padding:10px 3px;z-index:2}.bottom a{font-size:12px;color:#526579;text-align:center;padding:5px}.bottom a.active{color:#e86e20;font-weight:700}.bottom span{display:block;font-size:19px}.metric b{font-size:20px}.metric{padding:12px}.login{padding:22px}.welcome{padding:15px}}`;
+function page(content,title='BazerBD Pay'){return '<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>'+esc(title)+'</title><style>'+css+'</style>'+content+'</html>';}
+const brand='<div class="brand"><i>৳</i><div>Bazer<span>BD</span> Pay</div></div>';
+function authPage(register=false,error=''){
+ const password=register?'t1_'+random():'';
+ return page('<div class="auth"><section class="login">'+brand+'<h1>'+(register?'Create your account':'Welcome back')+'</h1><p class="muted">'+(register?'Register once. Use the same account in the app.':'Sign in to manage your payment reports.')+'</p>'+(error?'<div class="error">'+esc(error)+'</div>':'')+'<form method="post" action="/account/'+(register?'register':'login')+'"><label>Gmail / Email address<input name="email" type="email" required maxlength="254" autocomplete="email" placeholder="you@gmail.com"></label><label>'+(register?'Generated account password':'Account password')+'<input name="key" '+(register?'readonly value="'+password+'"':'type="password" autocomplete="current-password" placeholder="Enter your account password"')+' required maxlength="67"></label>'+(register?'<p class="note">Copy and save this password now. It is your BazerBD Account Device Key. Do not use your Gmail password. No email verification or password recovery is available.</p><label class="inline"><input type="checkbox" name="saved" value="yes" required> I have saved my account password.</label>':'')+'<button>'+(register?'Create Account':'Sign In')+'</button></form><p class="note">'+(register?'Already registered? <a href="/account/login">Sign in</a>':'New user? <a href="/account/register">Create an account</a>')+'</p><p class="note"><a href="/downloads/bazerbd-pay-accounts.apk">Download Android app</a></p></section></div>');
+}
+function userPage(s,token,u,newBotKey=''){
+ const view=['home','wallets','analytics','profile'].includes(u.searchParams.get('view'))?u.searchParams.get('view'):'home';
+ const links=[['home','⌂','Dashboard'],['wallets','↔','Gateway'],['analytics','▥','Analytics'],['profile','●','Profile']];
+ const nav=links.map(([id,i,label])=>'<a class="'+(id===view?'active':'')+'" href="/account?view='+id+'"><span>'+i+'</span> '+label+'</a>').join('');
+ const hidden='<input type="hidden" name="csrf" value="'+esc(token)+'">';
+ const logout='<form method="post" action="/account/logout" class="navlogout">'+hidden+'<button class="secondary">Sign out</button></form>';
+ const money=v=>'৳'+(Number(v||0)/100).toFixed(2);
+ const total=Number(s.totals.total||0),verified=Number(s.totals.verified||0),pending=Number(s.totals.pending||0);
+ const metrics=[['Verified volume',money(s.totals.volume),'#1476bb'],['Successful TXN',verified,'#159475'],['Pending review',pending,'#8850bf'],['SMS reports',total,'#e86e20']].map(([l,v,c])=>'<article class="metric" style="--accent:'+c+'"><small>'+esc(l)+'</small><b>'+esc(v)+'</b></article>').join('');
+ const activity=[['Verified',verified,'#159475'],['Pending',pending,'#8850bf'],['Other',Math.max(0,total-verified-pending),'#e86e20']].map(([l,n,c])=>'<div class="barrow"><small>'+l+'</small><div class="track"><div class="fill" style="background:'+c+';width:'+Math.min(100,100*n/Math.max(1,total))+'%"></div></div><small>'+n+'</small></div>').join('');
+ const wallets=s.methods.map(m=>'<form class="card" method="post" action="/account/settings">'+hidden+'<input type="hidden" name="method" value="'+esc(m.method)+'"><div class="reporthead"><h3>'+esc(m.method.toUpperCase())+'</h3><span class="badge '+(m.enabled?'':'off')+'">'+(m.enabled?'Active':'Inactive')+'</span></div><label>Receiving number<input name="account_number" inputmode="numeric" maxlength="12" value="'+esc(m.account_number)+'" placeholder="01XXXXXXXXX"></label><label>Account type<select name="account_type"><option value="personal" '+(m.account_type==='personal'?'selected':'')+'>Personal</option><option value="merchant" '+(m.account_type==='merchant'?'selected':'')+'>Merchant</option></select></label><label>Status<select name="enabled"><option value="0" '+(!m.enabled?'selected':'')+'>OFF</option><option value="1" '+(m.enabled?'selected':'')+'>ON</option></select></label><button>Save changes</button></form>').join('');
+ const reports=s.payments.map(p=>'<div class="report"><div class="reporthead"><b>'+esc(p.method.toUpperCase())+' · '+money(p.amount_paisa)+'</b><span class="badge '+(p.status==='verified'?'':'off')+'">'+esc(p.status)+'</span></div><p>TXID: '+esc(p.txid)+'</p><small>'+esc(p.reported_at)+' UTC</small>'+(p.status==='pending_review'?'<details><summary>Review official record</summary><form method="post" action="/account/review">'+hidden+'<input type="hidden" name="method" value="'+esc(p.method)+'"><input type="hidden" name="txid" value="'+esc(p.txid)+'"><input name="reference" required maxlength="160" placeholder="Official record reference"><label class="inline"><input type="checkbox" name="confirmed" value="yes" required> Checked official record</label><select name="decision"><option value="verified">Verified</option><option value="rejected">Rejected</option></select><button>Save review</button></form></details>':'')+'</div>').join('');
+ const q=esc((u.searchParams.get('q')||'').slice(0,64));
+ const href='/account?view='+view+'&amp;range='+s.range+'&amp;q='+encodeURIComponent(u.searchParams.get('q')||'')+'&amp;page=';
+ const history='<section class="card"><h2>Recent Transactions</h2><form class="filters" method="get" action="/account"><input type="hidden" name="view" value="'+view+'"><label>Period<select name="range">'+['today','7d','30d','all'].map(x=>'<option '+(x===s.range?'selected':'')+'>'+x+'</option>').join('')+'</select></label><label>TXID<input name="q" value="'+q+'" placeholder="Exact TXID"></label><button>Apply</button></form>'+(reports||'<p class="note">No transactions yet.</p>')+'<p class="note">Page '+(s.page+1)+' '+(s.page>0?'<a href="'+href+(s.page-1)+'">Previous</a> ':'')+(s.has_more?'<a href="'+href+(s.page+1)+'">Next</a>':'')+'</p></section>';
+ const profile='<section class="card"><h2>Account</h2><p>'+esc(s.email)+'</p><p class="note">Email is not verified. Use the same saved account password in Android. No recovery by email.</p><a class="button" href="/downloads/bazerbd-pay-accounts.apk">Download Android APK</a>'+logout+'</section><section class="card"><h2>Bot API</h2><p>Status: '+(s.bot_enabled?'Enabled':'Disabled')+'</p>'+(newBotKey?'<p>Copy this key now; it will not be shown again.</p><span class="secret">'+esc(newBotKey)+'</span>':'')+'<form method="post" action="/account/bot">'+hidden+'<button name="action" value="rotate">Generate / rotate key</button> <button class="secondary" name="action" value="disable">Disable</button></form><p class="note">Existing bots must integrate the API once. Claims require independent payment review. No automatic credit from SMS alone.</p></section>';
+ const content=view==='wallets'?'<h1>Payment Gateway</h1><div class="wallets">'+wallets+'</div>':view==='profile'?profile:'<section class="welcome"><h1>'+(view==='analytics'?'Payment Analytics':'Welcome back')+'</h1><p class="muted">Manage your personal payment reports.</p></section><div class="metrics">'+metrics+'</div><section class="card"><h2>Payment Activity</h2><small>'+esc(s.range)+' · status breakdown</small>'+activity+'</section>'+history;
+ return page('<div class="shell"><aside>'+brand+'<nav>'+nav+'</nav>'+logout+'</aside><main><header><b>BazerBD Pay</b><a href="/account?view=profile">My account</a></header>'+content+'<p class="note">Personal payment reports. SMS is not proof of settlement.</p></main><div class="bottom">'+nav+'</div></div>');
+}
+async function webRoute(req,env,u){
+ const p=u.pathname,v=req.method;
+ if(p==='/account/login'||p==='/account/register'){
+  const reg=p.endsWith('/register');
+  if(v==='GET')return html(authPage(reg));
+  if(v!=='POST')fail(405,'Method not allowed');
+  formOrigin(req,u);
+  try{
+   const d=await data(req),e=normalizeEmail(d.email),k=String(d.key||'');
+   if(!keyPattern.test(k))fail(422,'Enter your complete BazerBD account password');
+   await setup(env);
+   if(reg){
+    if(d.saved!=='yes')fail(422,'Save your generated password before registration');
+    const h=new Headers(req.headers);h.set('Content-Type','application/json');
+    const signupReq=new Request(u.origin+'/api/self/signup',{method:'POST',headers:h,body:JSON.stringify({email:e,key:k})});
+    await signup(signupReq,env);
+   }
+   const a=await stmt(env,'SELECT id,email,key_hash FROM self_accounts WHERE key_hash=? AND email=? AND enabled=1',await hash(k),e).first();
+   if(!a)fail(401,'Invalid email or account password');
+   const se=await startSession(env,a,req);
+   return new Response(null,{status:303,headers:{...headers,'Set-Cookie':se.cookie,Location:'/account'}});
+  }catch(e){return html(authPage(reg,e.status?e.message:'Account service unavailable'),e.status||503);}
+ }
+ const a=await session(req,env);
+ if(!a){return new Response(null,{status:303,headers:{...headers,Location:'/account/login'}});}
+ if(p==='/account'&&v==='GET')return html(userPage(await snapshot(env,a,u),await webCsrf(env,a),u));
+ if(v!=='POST')fail(405,'Method not allowed');
+ formOrigin(req,u);const d=await data(req);if(d.csrf!==await webCsrf(env,a))fail(403,'Invalid form token');
+ if(p==='/account/logout'){
+  await stmt(env,'DELETE FROM self_web_sessions WHERE token_hash=?',await hash(a.session)).run();
+  return new Response(null,{status:303,headers:{...headers,'Set-Cookie':cookieName+'=; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=0',Location:'/account/login'}});
+ }
+ if(p==='/account/settings'){await settings(env,a,d);return new Response(null,{status:303,headers:{...headers,Location:'/account?view=wallets'}});}
+ if(p==='/account/review'){await review(env,a,d);return new Response(null,{status:303,headers:{...headers,Location:'/account?view=analytics'}});}
+ if(p==='/account/bot'){const b=await botSettings(env,a,d);const view=new URL(u.origin+'/account?view=profile');return html(userPage(await snapshot(env,a,view),await webCsrf(env,a),view,b.bot_key||''));}
+ fail(404,'Not found');
+}
 export async function accountRoute(req,env){
  const u=new URL(req.url),p=u.pathname,v=req.method,k=req.headers.get('x-device-key')||'';
  if(!p.startsWith('/api/self/')&&!p.startsWith('/account')&&!(p==='/api/mobile/dashboard'&&k.startsWith('t1_'))&&!((p==='/health'||p==='/api/sms')&&k.startsWith('u1_')))return null;
@@ -128,15 +210,7 @@ export async function accountRoute(req,env){
   if(p==='/api/self/bot/claim'&&v==='POST'){const a=await botAuth(req,env);return await botClaim(req,env,a);}
   if(p==='/api/self/settings'&&v==='POST'){const a=await auth(req,env);await settings(env,a,await data(req));return json({ok:true});}
   if(p==='/api/self/review'&&v==='POST'){const a=await auth(req,env);await review(env,a,await data(req));return json({ok:true});}
-  if(['/account','/account/settings','/account/review'].includes(p)){
-   let a;try{a=await auth(req,env,true)}catch(e){if(e.status!==401&&e.status!==422)throw e;return html('<h1>Account login</h1><p>Use your registered email and generated Account Device Key. Create an account in the Android app first.</p>',401,{'WWW-Authenticate':'Basic realm="BazerBD Personal Account", charset="UTF-8"'});}
-   if(p==='/account'&&v==='GET')return html(webPage(await snapshot(env,a,u),await csrf(env,a)));
-   if(v!=='POST'||p==='/account')fail(405,'Method not allowed');
-   if(req.headers.get('Origin')!==u.origin)fail(403,'Invalid origin');
-   const d=await data(req);if(d.csrf!==await csrf(env,a))fail(403,'Invalid form token');
-   if(p==='/account/settings')await settings(env,a,d);else await review(env,a,d);
-   return new Response(null,{status:303,headers:{...headers,Location:'/account'}});
-  }
+  if(['/account','/account/login','/account/register','/account/logout','/account/settings','/account/review','/account/bot'].includes(p))return await webRoute(req,env,u);
   fail(404,'Not found');
  }catch(e){return json({ok:false,success:false,error:e.status?e.message:'Account service unavailable'},e.status||503);}
 }
