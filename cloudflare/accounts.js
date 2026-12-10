@@ -27,6 +27,7 @@ export const schema=[
  "CREATE TABLE IF NOT EXISTS self_signup_limits(bucket TEXT PRIMARY KEY,count INTEGER NOT NULL,day TEXT NOT NULL)",
  "CREATE TABLE IF NOT EXISTS self_bot_keys(account_id TEXT PRIMARY KEY REFERENCES self_accounts(id), key_hash TEXT NOT NULL UNIQUE, enabled INTEGER NOT NULL DEFAULT 0)",
  "CREATE TABLE IF NOT EXISTS self_bot_claims(account_id TEXT NOT NULL REFERENCES self_accounts(id), order_id TEXT NOT NULL, method TEXT NOT NULL, txid TEXT NOT NULL, amount_paisa INTEGER NOT NULL, claimed_at TEXT DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(account_id,order_id), UNIQUE(account_id,method,txid))",
+ "CREATE TABLE IF NOT EXISTS self_source_settlements(account_id TEXT NOT NULL REFERENCES self_accounts(id),order_id TEXT NOT NULL,method TEXT NOT NULL,txid TEXT NOT NULL,amount_paisa INTEGER NOT NULL,reference TEXT NOT NULL,PRIMARY KEY(method,txid),UNIQUE(account_id,order_id))",
  "CREATE TABLE IF NOT EXISTS self_web_sessions(token_hash TEXT PRIMARY KEY,account_id TEXT NOT NULL REFERENCES self_accounts(id),expires INTEGER NOT NULL)",
  "CREATE TABLE IF NOT EXISTS self_web_passwords(email TEXT PRIMARY KEY,account_id TEXT NOT NULL UNIQUE REFERENCES self_accounts(id),salt TEXT NOT NULL,digest TEXT NOT NULL)",
  "CREATE TABLE IF NOT EXISTS self_login_limits(bucket TEXT PRIMARY KEY,count INTEGER NOT NULL,expires INTEGER NOT NULL)",
@@ -107,7 +108,32 @@ async function botAuth(req,env){
  const a=await stmt(env,'SELECT b.account_id AS id FROM self_bot_keys b JOIN self_accounts a ON a.id=b.account_id WHERE b.key_hash=? AND b.enabled=1 AND a.enabled=1',await hash(k)).first();
  if(!a)fail(401,'Invalid bot key');return a;
 }
-async function botClaim(req,env,a){
+// Optional authoritative settlement adapter, configured only by the server operator.
+ // SMS reports and bot credentials cannot certify a settlement.
+ async function sourceConfirmedClaim(env,a,m,t,p,order){
+  if(env.SETTLEMENT_VERIFIER_ACCOUNT_ID!==a.id||typeof env.SETTLEMENT_VERIFIER_SECRET!=='string'||env.SETTLEMENT_VERIFIER_SECRET.length<32||!env.SETTLEMENT_VERIFIER_URL)return null;
+  let endpoint;try{endpoint=new URL(env.SETTLEMENT_VERIFIER_URL);if(endpoint.protocol!=='https:'||endpoint.username||endpoint.password)return null;}catch{return null;}
+  const match=await stmt(env,"SELECT m.account_number FROM self_payments p JOIN self_methods m ON p.account_id=m.account_id AND p.method=m.method WHERE p.account_id=? AND p.method=? AND p.txid=? AND p.amount_paisa=? AND p.status='pending_review' AND m.enabled=1 AND m.account_number<>''",a.id,m,t,p).first();
+  if(!match)return null;
+  let evidence;
+  try{
+   const response=await fetch(endpoint.toString(),{method:'POST',redirect:'error',signal:AbortSignal.timeout(5000),headers:{'Content-Type':'application/json','Authorization':'Bearer '+env.SETTLEMENT_VERIFIER_SECRET},body:JSON.stringify({account_id:a.id,method:m,txid:t,amount_paisa:p,currency:'BDT',recipient:match.account_number,order_id:order})});
+   if(!response.ok)return null;
+   evidence=await data(response);
+  }catch{return null;}
+  // The upstream must retrieve a final, independently recorded settlement and
+  // establish the actual order binding, not echo the submitted request.
+  if(evidence.status!=='settled'||evidence.currency!=='BDT'||evidence.account_id!==a.id||evidence.method!==m||evidence.txid!==t||evidence.amount_paisa!==p||evidence.recipient!==match.account_number||evidence.order_id!==order||typeof evidence.reference!=='string'||!/^[A-Za-z0-9_.:-]{3,100}$/.test(evidence.reference))return null;
+  const results=await env.DB.batch([
+   stmt(env,"INSERT OR IGNORE INTO self_source_settlements(account_id,order_id,method,txid,amount_paisa,reference) SELECT p.account_id,?,p.method,p.txid,p.amount_paisa,? FROM self_payments p JOIN self_methods m ON p.account_id=m.account_id AND p.method=m.method WHERE p.account_id=? AND p.method=? AND p.txid=? AND p.amount_paisa=? AND p.status='pending_review' AND m.enabled=1 AND m.account_number=? AND NOT EXISTS(SELECT 1 FROM self_bot_claims c WHERE c.account_id=p.account_id AND (c.order_id=? OR (c.method=p.method AND c.txid=p.txid)))",order,evidence.reference,a.id,m,t,p,match.account_number,order),
+   stmt(env,"INSERT OR IGNORE INTO self_bot_claims(account_id,order_id,method,txid,amount_paisa) SELECT account_id,order_id,method,txid,amount_paisa FROM self_source_settlements WHERE account_id=? AND order_id=? AND method=? AND txid=? AND amount_paisa=?",a.id,order,m,t,p),
+   stmt(env,"UPDATE self_payments SET status='verified',reference=?,reviewed_at=CURRENT_TIMESTAMP WHERE account_id=? AND method=? AND txid=? AND amount_paisa=? AND status='pending_review' AND EXISTS(SELECT 1 FROM self_source_settlements s JOIN self_bot_claims c ON c.account_id=s.account_id AND c.order_id=s.order_id AND c.method=s.method AND c.txid=s.txid AND c.amount_paisa=s.amount_paisa WHERE s.account_id=? AND s.order_id=? AND s.method=? AND s.txid=? AND s.amount_paisa=?)",'source:'+evidence.reference,a.id,m,t,p,a.id,order,m,t,p),
+   stmt(env,'SELECT order_id,method,txid,amount_paisa,claimed_at FROM self_bot_claims WHERE account_id=? AND order_id=?',a.id,order)
+  ]);
+  const row=results[3].results[0];
+  return row?{row,duplicate:results[1].meta.changes===0}:null;
+ }
+ async function botClaim(req,env,a){
  const d=await data(req),m=normalizeMethod(d.method),t=txid(d.txid),p=amount(d.amount),order=String(d.order_id||'').trim();
  if(!/^[a-zA-Z0-9_.:-]{1,100}$/.test(order))fail(422,'Invalid order ID');
  // Atomic claim only for an independently reviewed report and exact amount.
@@ -116,10 +142,15 @@ async function botClaim(req,env,a){
  stmt(env,"INSERT OR IGNORE INTO self_bot_claims(account_id,order_id,method,txid,amount_paisa) SELECT account_id,?,method,txid,amount_paisa FROM self_payments WHERE account_id=? AND method=? AND txid=? AND amount_paisa=? AND status='verified'",order,a.id,m,t,p),
  stmt(env,'SELECT order_id,method,txid,amount_paisa,claimed_at FROM self_bot_claims WHERE account_id=? AND order_id=?',a.id,order)
  ]);
- const row=results[1].results[0];
- if(!row)fail(409,'Payment not reviewed, amount mismatch, or already claimed');
+ let row=results[1].results[0],duplicate=results[0].meta.changes===0;
+ if(!row){
+  const confirmed=await sourceConfirmedClaim(env,a,m,t,p,order);
+  if(confirmed){row=confirmed.row;duplicate=confirmed.duplicate;}
+ }
+ if(!row)fail(409,'Payment not independently verified, amount mismatch, or already claimed');
  if(row.method!==m||row.txid!==t||row.amount_paisa!==p)fail(409,'Order already bound to another payment');
- return json({ok:true,claim:row,duplicate:results[0].meta.changes===0,verification:'owner_reviewed',notice:'Apply credit idempotently in your bot database only after confirming the order belongs to the intended user.'});
+ const source=await stmt(env,'SELECT reference FROM self_source_settlements WHERE account_id=? AND order_id=? AND method=? AND txid=? AND amount_paisa=?',a.id,order,m,t,p).first();
+ return json({ok:true,claim:row,duplicate,verification:source?'source_confirmed':'owner_reviewed',notice:'Apply credit idempotently in your bot database only after confirming the order belongs to the intended user.'});
 }
 async function csrf(env,a){return hash(env.ADMIN_KEY+':self-form:'+a.key_hash);}
 function webPage(s,token){
