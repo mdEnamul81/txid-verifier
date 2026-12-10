@@ -1,4 +1,4 @@
-name: Test build and publish BazerBD Pay v5.1
+name: Test build and publish BazerBD Pay v5.1.1
 
 on:
   push:
@@ -63,7 +63,7 @@ jobs:
           g = root / "app/build.gradle.kts"
           s = g.read_text()
           assert "versionCode = 1" in s and 'versionName = "1.0.0"' in s
-          g.write_text(s.replace("versionCode = 1", "versionCode = 8").replace('versionName = "1.0.0"', 'versionName = "5.1.0"').replace('applicationId = "com.txid.verifier"', 'applicationId = "com.txid.verifier.accounts"'))
+          g.write_text(s.replace("versionCode = 1", "versionCode = 9").replace('versionName = "1.0.0"', 'versionName = "5.1.1"').replace('applicationId = "com.txid.verifier"', 'applicationId = "com.txid.verifier.accounts"'))
           manifest = root / "app/src/main/AndroidManifest.xml"
           manifest.write_text(manifest.read_text().replace('android:label="TXID Verifier"', 'android:label="BazerBD Pay Accounts"'))
           PY
@@ -95,7 +95,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: bazerbd-pay-v51-apk
+          name: bazerbd-pay-v511-apk
           path: source/**/build/outputs/apk/debug/*.apk
           if-no-files-found: error
           retention-days: 14
@@ -113,7 +113,9 @@ jobs:
           test "$(stat -c%s "$apk")" -lt 26214400
           git fetch origin refs/heads/cloudflare-pay-v2:refs/remotes/origin/cloudflare-pay-v2
           # Refuse to overwrite any newer backend changes.
-          git diff --quiet 3273547adde3891c13b6cd99f33dedcb6b3051ac origin/cloudflare-pay-v2 -- cloudflare/accounts.js cloudflare/worker.js
+          if ! git diff --quiet HEAD origin/cloudflare-pay-v2 -- cloudflare/accounts.js cloudflare/worker.js; then
+            git diff --quiet 3273547adde3891c13b6cd99f33dedcb6b3051ac origin/cloudflare-pay-v2 -- cloudflare/accounts.js cloudflare/worker.js
+          fi
           git worktree add --detach "$RUNNER_TEMP/production" origin/cloudflare-pay-v2
           dest="$RUNNER_TEMP/production"
           cp cloudflare/accounts.js cloudflare/worker.js "$dest/cloudflare/"
@@ -123,5 +125,5 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add cloudflare/accounts.js cloudflare/worker.js cloudflare/public/downloads/bazerbd-pay-accounts.apk
-          git commit -m "Publish tested BazerBD Pay v5.1 website and Android APK"
+          git commit -m "Publish tested BazerBD Pay v5.1.1 website and Android APK"
           git push origin HEAD:cloudflare-pay-v2

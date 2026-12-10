@@ -239,8 +239,6 @@ internal fun MobileDashboardRoot(activity: MainActivity, resumeTick: Int) {
                             }, modifier = Modifier.fillMaxWidth().height(52.dp), shape = RoundedCornerShape(14.dp)) { Text(if (busy) "Connecting..." else "SIGN IN", fontWeight = FontWeight.Bold) }
                             if (error.isNotEmpty()) Text(error, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
                             Text("Use the device key from your website Profile, not your website or Gmail password.", style = MaterialTheme.typography.bodySmall, color = Color(0xFF526D85))
-                            TextButton(onClick = { activity.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(PAY_SERVER + "/account/register"))) }, modifier = Modifier.fillMaxWidth()) { Text("Create account") }
-                            TextButton(onClick = { activity.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(PAY_SERVER + "/account?view=profile"))) }, modifier = Modifier.fillMaxWidth()) { Text("Get Device Key") }
                         }
                     }
                 } else {
