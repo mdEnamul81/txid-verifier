@@ -1,3 +1,4 @@
+import { accountRoute } from './accounts.js';
 // BazerBD TXID Verifier — Cloudflare Worker, D1 binding DB.
 // Secrets: ADMIN_KEY (required), BOT_API_KEY (optional). Never hard-code secrets.
 const enc = new TextEncoder();
@@ -90,6 +91,7 @@ async function dashboard(env,newKey='',options=new URLSearchParams()){
 }
 export default {
  async fetch(req,env){try{
+  const accountResponse=await accountRoute(req,env);if(accountResponse)return accountResponse;
   const u=new URL(req.url), path=u.pathname, verb=req.method;
   if(path==='/downloads/txid-verifier.apk'&&(verb==='GET'||verb==='HEAD')){
    if(!await admin(req,env))return json({error:'Admin login required'},401,{'WWW-Authenticate':'Basic realm="BazerBD TXID", charset="UTF-8"'});
