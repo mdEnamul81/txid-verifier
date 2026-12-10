@@ -1,0 +1,51 @@
+name: Publish existing TXID APK to private Dashboard assets
+
+on:
+  push:
+    branches: [cloudflare-pay-v2]
+    paths:
+      - '.github/workflows/publish-dashboard-apk.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: cloudflare-pay-v2
+      - uses: actions/download-artifact@v4
+        with:
+          name: txid-verifier-apk
+          run-id: 47583987415
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/txid-apk
+      - name: Validate and stage original APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t apks < <(find "$RUNNER_TEMP/txid-apk" -type f -name '*.apk')
+          test "${#apks[@]}" -eq 1
+          apk="${apks[0]}"
+          unzip -tq "$apk"
+          unzip -Z1 "$apk" | grep -Fx AndroidManifest.xml
+          test "$(stat -c%s "$apk")" -lt 26214400
+          mkdir -p cloudflare/public/downloads
+          cp "$apk" cloudflare/public/downloads/txid-verifier.apk
+          sha256sum cloudflare/public/downloads/txid-verifier.apk
+      - name: Commit download asset
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add cloudflare/public/downloads/txid-verifier.apk
+          if git diff --cached --quiet; then exit 0; fi
+          git commit -m "Publish existing successful Android APK for Dashboard download"
+          git pull --rebase origin cloudflare-pay-v2
+          git push origin HEAD:cloudflare-pay-v2
