@@ -2,6 +2,7 @@ package com.txid.verifier
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.background
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -80,8 +81,9 @@ private fun accountError(ex: Exception) = when ((ex as? DashboardException)?.cod
     409 -> "Report already reviewed or data conflicts."
     422 -> "Check the entered details."
     429 -> "Registration limit reached."
-    503 -> "Account service not available yet."
-    else -> "Connection failed. Check internet and retry."
+    404 -> "Registration API not deployed on server yet."
+    503 -> "Account service unavailable. Check server deployment."
+    else -> if (ex is DashboardException) "Server returned HTTP " + ex.code else "Network connection failed. Check internet and retry."
 }
 
 private fun money(paisa: Long) = "৳" + String.format(Locale.US, "%,.2f", paisa / 100.0)
@@ -108,6 +110,7 @@ internal fun MobileDashboardRoot(activity: MainActivity, resumeTick: Int) {
     val prefs = remember { Prefs(activity) }
     var email by remember { mutableStateOf("") }
     var key by remember { mutableStateOf("") }
+    var showKey by remember { mutableStateOf(false) }
     var loginEmail by remember { mutableStateOf("") }
     var loginKey by remember { mutableStateOf("") }
     var data by remember { mutableStateOf<JSONObject?>(null) }
@@ -144,8 +147,7 @@ internal fun MobileDashboardRoot(activity: MainActivity, resumeTick: Int) {
                     signOut()
                     error = "Access denied. Check your registered email and Account Device Key."
                 } else {
-                    error = if (ex is DashboardException && ex.code == 422) "Check the email or filter."
-                    else "Connection failed. Check internet and server deployment, then retry."
+                    error = accountError(ex)
                 }
             } finally { busy = false }
         }
@@ -186,7 +188,7 @@ internal fun MobileDashboardRoot(activity: MainActivity, resumeTick: Int) {
     BackHandler(enabled = (smsSetup || panel != "dashboard") && !busy) { smsSetup = false; panel = "dashboard" }
     MaterialTheme(colorScheme = lightColorScheme(primary = Color(0xFFB95412), background = Color(0xFFF6F7F9), surface = Color.White)) {
         if (smsSetup) {
-            Column(Modifier.fillMaxSize()) {
+            Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).verticalScroll(rememberScrollState()).padding(12.dp)) {
                 TextButton(onClick = { smsSetup = false }) { Text("‹ Back to BazerBD Pay") }
                 Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text("Payment SMS permission", style = MaterialTheme.typography.titleLarge)
@@ -194,6 +196,7 @@ internal fun MobileDashboardRoot(activity: MainActivity, resumeTick: Int) {
                     Text(if (resumeTick >= 0 && androidx.core.content.ContextCompat.checkSelfPermission(activity, android.Manifest.permission.RECEIVE_SMS) == android.content.pm.PackageManager.PERMISSION_GRANTED) "SMS permission granted" else "SMS permission not granted")
                     Button(enabled = prefs.deviceKey.startsWith("u1_"), onClick = { activity.requestSmsPermission() }) { Text("Grant SMS permission") }
                     Button(enabled = prefs.deviceKey.startsWith("u1_"), onClick = { SyncWorker.enqueue(activity) }) { Text("Sync pending payment reports") }
+                    if (!prefs.deviceKey.startsWith("u1_")) Text("Create an account and sign in first to enable SMS permission.")
                     Text("Sign out closes the dashboard, not the linked SMS receiver. Revoke SMS permission in Android settings to stop capture.")
                 }
             }
@@ -205,7 +208,14 @@ internal fun MobileDashboardRoot(activity: MainActivity, resumeTick: Int) {
                         Text("BazerBD Pay", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
                         Text(if (register) "Create your personal payment account" else "Sign in to your payment dashboard")
                         OutlinedTextField(email, { email = it }, label = { Text("Email address") }, singleLine = true, enabled = !busy, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email), modifier = Modifier.fillMaxWidth())
-                        if (!register) OutlinedTextField(key, { key = it }, label = { Text("Device Key") }, singleLine = true, enabled = !busy, visualTransformation = PasswordVisualTransformation(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password), modifier = Modifier.fillMaxWidth())
+                        if (!register) OutlinedTextField(key, { key = it }, label = { Text("Device Key") }, singleLine = true, enabled = !busy, visualTransformation = if (showKey) androidx.compose.ui.text.input.VisualTransformation.None else PasswordVisualTransformation(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password), modifier = Modifier.fillMaxWidth())
+                        if (!register) {
+                            Row {
+                                TextButton(enabled = !busy, onClick = { key = clipboard.getText()?.text?.trim().orEmpty() }) { Text("Paste key") }
+                                TextButton(enabled = !busy, onClick = { showKey = !showKey }) { Text(if (showKey) "Hide key" else "Show key") }
+                            }
+                            if (key.isNotBlank() && !isAccountKey(key.trim())) Text("Use the full Account Device Key starting t1_ (67 characters).", color = MaterialTheme.colorScheme.error)
+                        }
                         Button(enabled = !busy && email.isNotBlank() && (if (register) prefs.deviceKey.isEmpty() else isAccountKey(key.trim())), onClick = {
                             if (register) createAccount() else load(email.trim().lowercase(Locale.ROOT), key.trim(), "today", "", 0, true)
                         }, modifier = Modifier.fillMaxWidth()) { Text(if (busy) "Connecting..." else if (register) "Create account" else "Sign in") }
