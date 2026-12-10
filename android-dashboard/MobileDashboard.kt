@@ -2,6 +2,9 @@ package com.txid.verifier
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.background
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -47,6 +50,44 @@ private suspend fun fetchDashboard(email: String, key: String, range: String, qu
             data
         } finally { c.disconnect() }
     }
+private suspend fun accountPost(path: String, payload: JSONObject, email: String = "", key: String = ""): JSONObject =
+    withContext(Dispatchers.IO) {
+        val c = URL(PAY_SERVER + path).openConnection() as HttpsURLConnection
+        try {
+            c.instanceFollowRedirects = false
+            c.connectTimeout = 15000
+            c.readTimeout = 20000
+            c.requestMethod = "POST"
+            c.doOutput = true
+            c.setRequestProperty("Content-Type", "application/json")
+            if (key.isNotEmpty()) {
+                c.setRequestProperty("x-device-key", key)
+                c.setRequestProperty("x-login-email", email)
+            }
+            c.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
+            val code = c.responseCode
+            if (code !in 200..299) throw DashboardException(code)
+            val data = JSONObject(c.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() })
+            if (!data.optBoolean("ok")) throw DashboardException(503)
+            data
+        } finally { c.disconnect() }
+    }
+private fun newAccountKey(): String {
+    val bytes = ByteArray(32)
+    java.security.SecureRandom().nextBytes(bytes)
+    return "t1_" + bytes.joinToString("") { "%02x".format(it.toInt() and 255) }
+}
+private fun isAccountKey(s: String) = Regex("^t1_[0-9a-f]{64}$").matches(s)
+private fun accountError(ex: Exception) = when ((ex as? DashboardException)?.code) {
+    401, 403 -> "Invalid email or account key."
+    409 -> "Report already reviewed or data conflicts."
+    422 -> "Check the entered details."
+    429 -> "Registration limit reached."
+    404 -> "Registration API not deployed on server yet."
+    503 -> "Account service unavailable. Check server deployment."
+    else -> if (ex is DashboardException) "Server returned HTTP " + ex.code else "Network connection failed. Check internet and retry."
+}
+
 private fun money(paisa: Long) = "৳" + String.format(Locale.US, "%,.2f", paisa / 100.0)
 private fun displayMethod(method: String) = when(method) {
     "bkash" -> "bKash"; "nagad" -> "Nagad"; "rocket" -> "Rocket"; else -> method
@@ -63,8 +104,15 @@ private fun reportTime(raw: String): String = try {
 @Composable
 internal fun MobileDashboardRoot(activity: MainActivity, resumeTick: Int) {
     var smsSetup by remember { mutableStateOf(false) }
+    var register by remember { mutableStateOf(false) }
+    var issuedKey by remember { mutableStateOf("") }
+    var botKey by remember { mutableStateOf("") }
+    var panel by remember { mutableStateOf("dashboard") }
+    val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
+    val prefs = remember { Prefs(activity) }
     var email by remember { mutableStateOf("") }
     var key by remember { mutableStateOf("") }
+    var showKey by remember { mutableStateOf(false) }
     var loginEmail by remember { mutableStateOf("") }
     var loginKey by remember { mutableStateOf("") }
     var data by remember { mutableStateOf<JSONObject?>(null) }
@@ -77,7 +125,7 @@ internal fun MobileDashboardRoot(activity: MainActivity, resumeTick: Int) {
     val scope = rememberCoroutineScope()
     val signedIn = loginKey.isNotEmpty()
     fun signOut() {
-        loginKey = ""; loginEmail = ""; key = ""; data = null; error = ""; range = "today"; query = ""; appliedQuery = ""; page = 0
+        loginKey = ""; loginEmail = ""; key = ""; issuedKey = ""; botKey = ""; panel = "dashboard"; register = false; data = null; error = ""; range = "today"; query = ""; appliedQuery = ""; page = 0
     }
     fun load(e: String, k: String, nextRange: String, q: String, nextPage: Int, login: Boolean = false) {
         if (busy) return
@@ -86,8 +134,10 @@ internal fun MobileDashboardRoot(activity: MainActivity, resumeTick: Int) {
             try {
                 val result = fetchDashboard(e, k, nextRange, q, nextPage)
                 if (login) {
-                    // Save the existing SMS uploader configuration only after server authorization.
-                    Prefs(activity).apply { serverUrl = PAY_SERVER; deviceKey = k }
+                    val upload = result.optString("upload_key")
+                    if (result.optString("account_type") != "personal_account" || !Regex("^u1_[0-9a-f]{64}$").matches(upload)) throw DashboardException(403)
+                    if (prefs.deviceKey.isNotEmpty() && prefs.deviceKey != upload) { error = "This installation is linked to another account. Use its existing key; pending SMS must not be reassigned."; return@launch }
+                    prefs.apply { serverUrl = PAY_SERVER; deviceKey = upload }
                     loginEmail = e; loginKey = k; key = ""
                     SyncWorker.enqueue(activity)
                 }
@@ -97,62 +147,200 @@ internal fun MobileDashboardRoot(activity: MainActivity, resumeTick: Int) {
             } catch (ex: Exception) {
                 if (ex is DashboardException && ex.code in listOf(401,403)) {
                     signOut()
-                    error = "Access denied. Check your Device Key and ask the admin to save your mobile dashboard email."
+                    error = "Access denied. Check your registered email and Account Device Key."
                 } else {
-                    error = if (ex is DashboardException && ex.code == 422) "Check the email or filter."
-                    else "Connection failed. Check internet and server deployment, then retry."
+                    error = accountError(ex)
                 }
             } finally { busy = false }
         }
     }
-    BackHandler(enabled = smsSetup && !busy) { smsSetup = false }
-    MaterialTheme(colorScheme = lightColorScheme(primary = Color(0xFFB95412), background = Color(0xFFF6F7F9), surface = Color.White)) {
+    fun createAccount() {
+        if (busy || prefs.deviceKey.isNotEmpty()) return
+        val e = email.trim().lowercase(Locale.ROOT)
+        val k = if (isAccountKey(issuedKey)) issuedKey else newAccountKey()
+        issuedKey = k
+        busy = true; error = ""
+        scope.launch {
+            try {
+                accountPost("/api/self/signup", JSONObject().put("email", e).put("key", k))
+                val result = fetchDashboard(e, k, "today", "", 0)
+                val upload = result.optString("upload_key")
+                if (!Regex("^u1_[0-9a-f]{64}$").matches(upload)) throw DashboardException(503)
+                prefs.apply { serverUrl = PAY_SERVER; deviceKey = upload }
+                loginEmail = e; loginKey = k; key = ""; data = result; register = false
+                SyncWorker.enqueue(activity)
+            } catch (ex: kotlinx.coroutines.CancellationException) { throw ex }
+            catch (ex: Exception) { error = accountError(ex) }
+            finally { busy = false }
+        }
+    }
+    fun updateAccount(path: String, payload: JSONObject) {
+        if (busy || !signedIn) return
+        busy = true; error = ""
+        scope.launch {
+            try {
+                val result = accountPost(path, payload, loginEmail, loginKey)
+                if (path == "/api/self/bot/settings") botKey = result.optString("bot_key")
+                data = fetchDashboard(loginEmail, loginKey, range, appliedQuery, page)
+            } catch (ex: kotlinx.coroutines.CancellationException) { throw ex }
+            catch (ex: Exception) { error = accountError(ex); if (ex is DashboardException && ex.code in listOf(401,403)) { signOut(); error = accountError(ex) } }
+            finally { busy = false }
+        }
+    }
+    BackHandler(enabled = (smsSetup || panel != "dashboard") && !busy) { smsSetup = false; panel = "dashboard" }
+    MaterialTheme(colorScheme = lightColorScheme(primary = Color(0xFF1675C1), secondary = Color(0xFF078B9D), background = Color(0xFFF4F7FB), surface = Color.White, onSurface = Color(0xFF172B42), onBackground = Color(0xFF172B42))) {
         if (smsSetup) {
-            Column(Modifier.fillMaxSize()) {
+            Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).verticalScroll(rememberScrollState()).padding(12.dp)) {
                 TextButton(onClick = { smsSetup = false }) { Text("‹ Back to BazerBD Pay") }
-                Box(Modifier.weight(1f)) { AppRoot(activity, resumeTick) }
+                Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text("Payment SMS permission", style = MaterialTheme.typography.titleLarge)
+                    Text("Enable only on your own payment receiving phone. Do not enable SMS forwarding in both old and new apps.")
+                    Text(if (resumeTick >= 0 && androidx.core.content.ContextCompat.checkSelfPermission(activity, android.Manifest.permission.RECEIVE_SMS) == android.content.pm.PackageManager.PERMISSION_GRANTED) "SMS permission granted" else "SMS permission not granted")
+                    Button(enabled = prefs.deviceKey.startsWith("u1_"), onClick = { activity.requestSmsPermission() }) { Text("Grant SMS permission") }
+                    Button(enabled = prefs.deviceKey.startsWith("u1_"), onClick = { SyncWorker.enqueue(activity) }) { Text("Sync pending payment reports") }
+                    if (!prefs.deviceKey.startsWith("u1_")) Text("Create an account and sign in first to enable SMS permission.")
+                    Text("Sign out closes the dashboard, not the linked SMS receiver. Revoke SMS permission in Android settings to stop capture.")
+                }
             }
         } else {
             Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
                 if (!signedIn) {
-                    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                        Spacer(Modifier.height(24.dp))
-                        Text("BazerBD Pay", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
-                        Text("Sign in to your payment dashboard")
-                        OutlinedTextField(email, { email = it }, label = { Text("Authorized email") }, singleLine = true, enabled = !busy, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email), modifier = Modifier.fillMaxWidth())
-                        OutlinedTextField(key, { key = it }, label = { Text("Device Key") }, singleLine = true, enabled = !busy, visualTransformation = PasswordVisualTransformation(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password), modifier = Modifier.fillMaxWidth())
-                        Button(enabled = !busy && email.isNotBlank() && key.trim().length >= 32, onClick = {
-                            load(email.trim().lowercase(Locale.ROOT), key.trim(), "today", "", 0, true)
-                        }, modifier = Modifier.fillMaxWidth()) { Text(if (busy) "Connecting..." else "Sign in") }
+                    Column(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color(0xFFE1F3FF), Color(0xFFF4F7FB)))).verticalScroll(rememberScrollState()).padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Spacer(Modifier.height(28.dp))
+                        Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Box(Modifier.size(68.dp).background(Color(0xFF1675C1), RoundedCornerShape(22.dp)), contentAlignment = Alignment.Center) { Text("৳", color = Color.White, style = MaterialTheme.typography.headlineLarge, fontWeight = FontWeight.Bold) }
+                            Text("BazerBD Pay", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
+                            Text(if (register) "Create your payment account" else "Secure payment gateway", color = Color(0xFF526D85))
+                        }
+                        Spacer(Modifier.height(12.dp))
+                        OutlinedTextField(email, { email = it }, label = { Text("Gmail / Email address") }, singleLine = true, enabled = !busy, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email), modifier = Modifier.fillMaxWidth())
+                        if (!register) OutlinedTextField(key, { key = it }, label = { Text("Account password") }, singleLine = true, enabled = !busy, visualTransformation = if (showKey) androidx.compose.ui.text.input.VisualTransformation.None else PasswordVisualTransformation(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password), modifier = Modifier.fillMaxWidth())
+                        if (!register) {
+                            Row {
+                                TextButton(enabled = !busy, onClick = { key = clipboard.getText()?.text?.trim().orEmpty() }) { Text("Paste password") }
+                                TextButton(enabled = !busy, onClick = { showKey = !showKey }) { Text(if (showKey) "Hide" else "Show") }
+                            }
+                            if (key.isNotBlank() && !isAccountKey(key.trim())) Text("Use the complete BazerBD account password starting t1_.", color = MaterialTheme.colorScheme.error)
+                        }
+                        Button(enabled = !busy && email.isNotBlank() && (if (register) prefs.deviceKey.isEmpty() else isAccountKey(key.trim())), onClick = {
+                            if (register) createAccount() else load(email.trim().lowercase(Locale.ROOT), key.trim(), "today", "", 0, true)
+                        }, modifier = Modifier.fillMaxWidth().height(52.dp), shape = RoundedCornerShape(14.dp)) { Text(if (busy) "Connecting..." else if (register) "Create account" else "Sign in") }
+                        if (prefs.deviceKey.isEmpty()) TextButton(enabled = !busy, onClick = { register = !register; error = "" }) { Text(if (register) "Already have an account? Sign in" else "New user? Create account") }
+                        if (register && issuedKey.isNotEmpty()) {
+                            Text("Save the generated key privately. If connection fails, retry with this same key.")
+                            TextButton(onClick = { clipboard.setText(androidx.compose.ui.text.AnnotatedString(issuedKey)) }) { Text("Copy generated Account Device Key") }
+                        }
                         if (error.isNotEmpty()) Text(error, color = MaterialTheme.colorScheme.error)
-                        Text("Use the email approved under Manage Devices on the website. Never enter your email account password.")
+                        Text("Use the same Gmail address and generated BazerBD password on the website and in this app. Never enter your Gmail password. Email verification and recovery are not available.")
                         TextButton(enabled = !busy, onClick = { smsSetup = true }) { Text("SMS & device settings") }
-                        Text("Server: " + PAY_SERVER, style = MaterialTheme.typography.bodySmall)
+                        TextButton(onClick = { activity.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(PAY_SERVER + "/account/register"))) }) { Text("Register on website") }
                     }
                 } else {
                     val totals = data?.optJSONObject("totals") ?: JSONObject()
                     val arr = data?.optJSONArray("payments")
                     val rows = (0 until (arr?.length() ?: 0)).mapNotNull { arr?.optJSONObject(it) }
-                    LazyColumn(Modifier.fillMaxSize().padding(horizontal = 14.dp), verticalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(vertical = 16.dp)) {
-                        item {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text("BazerBD Pay", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.headlineSmall, modifier = Modifier.weight(1f))
-                                TextButton(enabled = !busy, onClick = { signOut() }) { Text("Sign out") }
-                            }
-                            Text(loginEmail, style = MaterialTheme.typography.bodySmall)
-                            Row {
+                    Column(Modifier.fillMaxSize()) {
+                        Surface(color = Color.White, shadowElevation = 2.dp) {
+                            Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Box(Modifier.size(36.dp).background(Color(0xFF1675C1), RoundedCornerShape(11.dp)), contentAlignment = Alignment.Center) { Text("৳", color = Color.White, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold) }
+                                Spacer(Modifier.width(10.dp))
+                                Column(Modifier.weight(1f)) {
+                                    Text(when(panel) { "gateway" -> "Gateway"; "analytics" -> "Analytics"; "profile", "payments", "bot" -> "Account"; else -> "BazerBD Pay" }, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                                    Text("Payment management", color = Color(0xFF64788B), style = MaterialTheme.typography.labelSmall)
+                                }
                                 TextButton(enabled = !busy, onClick = { load(loginEmail, loginKey, range, appliedQuery, page) }) { Text("Refresh") }
-                                TextButton(enabled = !busy, onClick = { smsSetup = true }) { Text("SMS settings") }
                             }
-                            if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-                            if (error.isNotEmpty()) Text(error, color = MaterialTheme.colorScheme.error)
+                        }
+                        if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+                        if (error.isNotEmpty()) Text(error, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(12.dp))
+                        androidx.compose.runtime.key(panel) {
+                        LazyColumn(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 12.dp), verticalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(vertical = 12.dp)) {
+                            if (panel == "dashboard") {
+                                item {
+                                    Card(colors = CardDefaults.cardColors(containerColor = Color(0xFFE1F1FF)), modifier = Modifier.fillMaxWidth()) {
+                                        Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                                            Column(Modifier.weight(1f)) {
+                                                Text("Welcome to BazerBD Pay", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                                                Text("Your bKash, Nagad and Rocket payment reports", style = MaterialTheme.typography.bodySmall)
+                                            }
+                                            Text("৳", color = Color(0xFF1675C1), style = MaterialTheme.typography.displaySmall)
+                                        }
+                                    }
+                                }
+                            }
+                            if (panel == "gateway") {
+                                item {
+                                    val granted = resumeTick >= 0 && androidx.core.content.ContextCompat.checkSelfPermission(activity, android.Manifest.permission.RECEIVE_SMS) == android.content.pm.PackageManager.PERMISSION_GRANTED
+                                    Card(Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = Color.White)) {
+                                        Column(Modifier.padding(18.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                                            Text("SMS Gateway", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                                            Text(if (granted) "SMS permission granted" else "Gateway access is required", color = if (granted) Color(0xFF08714B) else Color(0xFF9A6210))
+                                            Text("Enable only on your own receiving phone. Do not enable forwarding in both old and new apps.")
+                                            Button(enabled = !busy, onClick = { activity.requestSmsPermission() }, modifier = Modifier.fillMaxWidth()) { Text("Grant SMS permission") }
+                                            OutlinedButton(enabled = !busy && granted, onClick = { SyncWorker.enqueue(activity) }, modifier = Modifier.fillMaxWidth()) { Text("Sync pending reports") }
+                                            Text("If Android blocks permission, check app permission settings. The app cannot override a system denial.", style = MaterialTheme.typography.bodySmall)
+                                        }
+                                    }
+                                }
+                            }
+                            if (panel in listOf("profile","payments","bot")) {
+                                item {
+                                    Card(Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = Color.White)) {
+                                        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            Text("My account", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                                            Text(loginEmail)
+                                            Text("Email not verified • Personal account", style = MaterialTheme.typography.bodySmall)
+                                            if (issuedKey.isNotEmpty()) Text("Account created. Save your key privately.")
+                                            TextButton(onClick = { clipboard.setText(androidx.compose.ui.text.AnnotatedString(loginKey)) }) { Text("Copy account password") }
+                                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                                FilterChip(selected = panel == "payments", onClick = { panel = "payments" }, enabled = !busy, label = { Text("Wallets") })
+                                                FilterChip(selected = panel == "bot", onClick = { panel = "bot" }, enabled = !busy, label = { Text("Bot API") })
+                                            }
+                                            OutlinedButton(enabled = !busy, onClick = { signOut() }, modifier = Modifier.fillMaxWidth()) { Text("Sign out") }
+                                        }
+                                    }
+                                }
+                            }
+                        if (panel == "payments" || panel == "profile") {
+                            val pm = data?.optJSONArray("methods")
+                            val options = (0 until (pm?.length() ?: 0)).mapNotNull { pm?.optJSONObject(it) }
+                            items(options, key = { it.optString("method") }) { method ->
+                                AccountMethodCard(method, busy) { payload -> updateAccount("/api/self/settings", payload) }
+                            }
+                        }
+                        if (panel == "bot") {
+                            item {
+                                Card(Modifier.fillMaxWidth()) {
+                                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Text("Bot API settings", style = MaterialTheme.typography.titleLarge)
+                                        Text(if (data?.optBoolean("bot_enabled") == true) "Enabled" else "Disabled")
+                                        Button(enabled = !busy, onClick = { updateAccount("/api/self/bot/settings", JSONObject().put("action","rotate")) }) { Text("Generate / rotate bot API key") }
+                                        OutlinedButton(enabled = !busy, onClick = { updateAccount("/api/self/bot/settings", JSONObject().put("action","disable")) }) { Text("Disable bot API") }
+                                        if (botKey.isNotEmpty()) {
+                                            Text("Copy the new key now. Store it only on your bot server.")
+                                            TextButton(onClick = { clipboard.setText(androidx.compose.ui.text.AnnotatedString(botKey)) }) { Text("Copy bot API key") }
+                                        }
+                                        TextButton(onClick = { clipboard.setText(androidx.compose.ui.text.AnnotatedString(PAY_SERVER + "/api/self/bot/")) }) { Text("Copy bot API URL") }
+                                        Text("GET methods; POST claim. Send x-bot-key header. Claim requires order_id, method, txid and amount in BDT. Only owner-reviewed reports can be claimed once. Existing bots need a one-time code integration and idempotent credit ledger.")
+                                        Text("No Telegram bot token required here. The API key is not your BotFather token.")
+                                    }
+                                }
+                            }
+                        }
+                        if (panel == "dashboard" || panel == "analytics") {
+                        item {
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Box(Modifier.weight(1f)) { PaymentMetric("Verified volume", money(totals.optLong("volume")), "Confirmed BDT", Color(0xFF1675C1)) }
+                                Box(Modifier.weight(1f)) { PaymentMetric("Verified", totals.optLong("verified").toString(), "Transactions", Color(0xFF159475)) }
+                            }
                         }
                         item {
-                            PaymentMetric("Verified payment volume", money(totals.optLong("volume")), "Confirmed payment records", Color(0xFF8850BF))
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Box(Modifier.weight(1f)) { PaymentMetric("Pending", totals.optLong("pending").toString(), "Needs review", Color(0xFF8850BF)) }
+                                Box(Modifier.weight(1f)) { PaymentMetric("SMS reports", totals.optLong("total").toString(), "Received", Color(0xFFE18021)) }
+                            }
                         }
-                        item { PaymentMetric("Successful TXN", totals.optLong("verified").toString(), "Verified transactions", Color(0xFF159475)) }
-                        item { PaymentMetric("Pending review", totals.optLong("pending").toString(), "Awaiting independent review", Color(0xFFE18021)) }
-                        item { PaymentMetric("SMS reports", totals.optLong("total").toString(), "Received reports", Color(0xFF1697BB)) }
+                        item { ReportActivity(totals, range) }
                         item {
                             Text("Transactions", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
@@ -175,6 +363,7 @@ internal fun MobileDashboardRoot(activity: MainActivity, resumeTick: Int) {
                                     Text("TXID: " + row.optString("txid"))
                                     Text(displayStatus(row.optString("status")), color = if(row.optString("status")=="verified") Color(0xFF08714B) else Color(0xFF94520C))
                                     Text(reportTime(row.optString("reported_at")), style = MaterialTheme.typography.bodySmall)
+                                    if (row.optString("status") == "pending_review") AccountReview(row, busy) { payload -> updateAccount("/api/self/review", payload) }
                                 }
                             }
                         }
@@ -183,7 +372,15 @@ internal fun MobileDashboardRoot(activity: MainActivity, resumeTick: Int) {
                                 OutlinedButton(enabled = !busy && page > 0, onClick = { load(loginEmail, loginKey, range, appliedQuery, page-1) }) { Text("Previous") }
                                 OutlinedButton(enabled = !busy && data?.optBoolean("has_more") == true, onClick = { load(loginEmail, loginKey, range, appliedQuery, page+1) }) { Text("Next") }
                             }
-                            Text("Read-only dashboard. SMS is not proof of payment. Sign out closes dashboard access; the separately configured SMS uploader remains active.", style = MaterialTheme.typography.bodySmall)
+                            Text("SMS reports are not proof of payment. Review official records before approval.", style = MaterialTheme.typography.bodySmall)
+                        }
+                        }
+                        }
+                        }
+                        NavigationBar(containerColor = Color.White, tonalElevation = 2.dp) {
+                            listOf(Triple("dashboard","⌂","Home"), Triple("gateway","↔","Gateway"), Triple("analytics","▥","Analytics"), Triple("profile","●","Profile")).forEach { (id, glyph, label) ->
+                                NavigationBarItem(selected = panel == id || (id == "profile" && panel in listOf("payments","bot")), enabled = !busy, onClick = { panel = id }, icon = { Text(glyph, style = MaterialTheme.typography.titleLarge) }, label = { Text(label, style = MaterialTheme.typography.labelSmall) })
+                            }
                         }
                     }
                 }
@@ -194,11 +391,76 @@ internal fun MobileDashboardRoot(activity: MainActivity, resumeTick: Int) {
 
 @Composable
 private fun PaymentMetric(label: String, amount: String, detail: String, color: Color) {
-    Card(Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = Color.White)) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text(label.uppercase(Locale.ROOT), style = MaterialTheme.typography.labelMedium, color = color)
-            Text(amount, style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
+    Card(Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = color.copy(alpha = 0.075f)), shape = RoundedCornerShape(14.dp)) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(label, style = MaterialTheme.typography.labelMedium, color = color)
+            Text(amount, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
             Text(detail, style = MaterialTheme.typography.bodySmall)
+        }
+    }
+}
+
+@Composable
+private fun AccountMethodCard(method: JSONObject, busy: Boolean, save: (JSONObject)->Unit) {
+    val id = method.optString("method")
+    var number by remember(id, method.optString("account_number")) { mutableStateOf(method.optString("account_number")) }
+    var active by remember(id, method.optInt("enabled")) { mutableStateOf(method.optInt("enabled") == 1) }
+    var type by remember(id, method.optString("account_type")) { mutableStateOf(method.optString("account_type", "personal")) }
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(displayMethod(id), style = MaterialTheme.typography.titleLarge)
+            Row(verticalAlignment = Alignment.CenterVertically) { Text(if (active) "Active" else "Inactive", modifier = Modifier.weight(1f)); Switch(checked = active, onCheckedChange = { active = it }, enabled = !busy) }
+            OutlinedTextField(number, { number = it.take(12) }, label = { Text("Receiving number") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone), singleLine = true, enabled = !busy, modifier = Modifier.fillMaxWidth())
+            Row {
+                FilterChip(selected = type == "personal", onClick = { type = "personal" }, enabled = !busy, label = { Text("Personal") })
+                Spacer(Modifier.width(6.dp))
+                FilterChip(selected = type == "merchant", onClick = { type = "merchant" }, enabled = !busy, label = { Text("Merchant") })
+            }
+            Button(enabled = !busy, onClick = { save(JSONObject().put("method",id).put("account_number",number.trim()).put("account_type",type).put("enabled",if(active) 1 else 0)) }) { Text("Save changes") }
+        }
+    }
+}
+
+@Composable
+private fun AccountReview(row: JSONObject, busy: Boolean, save: (JSONObject)->Unit) {
+    var open by remember { mutableStateOf(false) }
+    var reference by remember { mutableStateOf("") }
+    var checked by remember { mutableStateOf(false) }
+    var decision by remember { mutableStateOf("verified") }
+    TextButton(enabled = !busy, onClick = { open = !open }) { Text("Review official record") }
+    if (open) {
+        OutlinedTextField(reference, { reference = it.take(160) }, label = { Text("Official record reference") }, enabled = !busy)
+        Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(checked = checked, onCheckedChange = { checked = it }, enabled = !busy); Text("Checked official payment record") }
+        Row {
+            FilterChip(selected = decision == "verified", onClick = { decision = "verified" }, label = { Text("Verified") }, enabled = !busy)
+            Spacer(Modifier.width(6.dp))
+            FilterChip(selected = decision == "rejected", onClick = { decision = "rejected" }, label = { Text("Rejected") }, enabled = !busy)
+        }
+        Button(enabled = !busy && checked && reference.trim().length >= 3, onClick = { save(JSONObject().put("method",row.optString("method")).put("txid",row.optString("txid")).put("reference",reference.trim()).put("confirmed","yes").put("decision",decision)) }) { Text("Save review") }
+    }
+}
+
+@Composable
+private fun ReportActivity(totals: JSONObject, range: String) {
+    val verified = totals.optLong("verified").coerceAtLeast(0)
+    val pending = totals.optLong("pending").coerceAtLeast(0)
+    val total = totals.optLong("total").coerceAtLeast(0)
+    val other = (total - verified - pending).coerceAtLeast(0)
+    val maximum = maxOf(verified, pending, other, 1L)
+    Card(Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = Color.White), shape = RoundedCornerShape(14.dp)) {
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text("Payment activity", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+            Text("Status breakdown • " + when(range) { "7d" -> "Last 7 days"; "30d" -> "Last 30 days"; "all" -> "All time"; else -> "Today" }, style = MaterialTheme.typography.bodySmall)
+            if (total == 0L) Text("No payment reports yet", style = MaterialTheme.typography.bodySmall)
+            listOf(Triple("Verified", verified, Color(0xFF159475)), Triple("Pending", pending, Color(0xFF8850BF)), Triple("Other", other, Color(0xFFB47742))).forEach { (name, count, color) ->
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(name, Modifier.width(66.dp), style = MaterialTheme.typography.labelMedium)
+                    Box(Modifier.weight(1f).height(10.dp).background(Color(0xFFE9EEF4), RoundedCornerShape(6.dp))) {
+                        if (count > 0) Box(Modifier.fillMaxWidth((count.toDouble()/maximum).toFloat().coerceIn(0f,1f)).height(10.dp).background(color, RoundedCornerShape(6.dp)))
+                    }
+                    Text(count.toString(), style = MaterialTheme.typography.labelMedium)
+                }
+            }
         }
     }
 }

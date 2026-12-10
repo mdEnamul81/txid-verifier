@@ -93,6 +93,16 @@ export default {
  async fetch(req,env){try{
   const accountResponse=await accountRoute(req,env);if(accountResponse)return accountResponse;
   const u=new URL(req.url), path=u.pathname, verb=req.method;
+  if(path==='/downloads/bazerbd-pay-accounts.apk'&&(verb==='GET'||verb==='HEAD')){
+   const asset=await env.APK_ASSETS.fetch(new Request(u.origin+path,{method:verb}));
+   if(!asset.ok)return json({error:'New APK not yet published'},503);
+   const h=new Headers(asset.headers);
+   h.set('Content-Type','application/vnd.android.package-archive');
+   h.set('Content-Disposition','attachment; filename="BazerBD-Pay.apk"');
+   h.set('X-Content-Type-Options','nosniff');
+   h.set('Cache-Control','public, max-age=300');
+   return new Response(verb==='HEAD'?null:asset.body,{status:asset.status,headers:h});
+  }
   if(path==='/downloads/txid-verifier.apk'&&(verb==='GET'||verb==='HEAD')){
    if(!await admin(req,env))return json({error:'Admin login required'},401,{'WWW-Authenticate':'Basic realm="BazerBD TXID", charset="UTF-8"'});
    const asset=await env.APK_ASSETS.fetch(new Request(u.origin+path,{method:verb}));
