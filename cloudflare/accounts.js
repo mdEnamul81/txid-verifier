@@ -12,6 +12,7 @@ const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&
 const methods=['bkash','nagad','rocket'];
 const keyPattern=/^t1_[0-9a-f]{64}$/;
 const uploadPattern=/^u1_[0-9a-f]{64}$/;
+const botPattern=/^b1_[0-9a-f]{64}$/;
 const normalizeEmail=v=>{const s=String(v??'').trim().toLowerCase();if(s.length>254||!/^[-a-z0-9._+]+@[a-z0-9.-]+\.[a-z]{2,}$/i.test(s))fail(422,'Invalid email');return s;};
 const normalizeMethod=v=>{const m=String(v??'').toLowerCase().trim();if(!methods.includes(m))fail(422,'Invalid payment method');return m;};
 const txid=v=>{const s=String(v??'').trim().toUpperCase();if(!/^[A-Z0-9-]{4,64}$/.test(s))fail(422,'Invalid TXID');return s;};
@@ -21,7 +22,9 @@ export const schema=[
  "CREATE TABLE IF NOT EXISTS self_payments(account_id TEXT NOT NULL REFERENCES self_accounts(id),method TEXT NOT NULL,txid TEXT NOT NULL,amount_paisa INTEGER NOT NULL CHECK(amount_paisa>0),status TEXT NOT NULL DEFAULT 'pending_review',reported_at TEXT DEFAULT CURRENT_TIMESTAMP,reference TEXT,reviewed_at TEXT,PRIMARY KEY(account_id,method,txid))",
  "CREATE INDEX IF NOT EXISTS self_payments_time ON self_payments(account_id,reported_at DESC)",
  "CREATE TABLE IF NOT EXISTS self_methods(account_id TEXT NOT NULL REFERENCES self_accounts(id),method TEXT NOT NULL,account_number TEXT NOT NULL DEFAULT '',account_type TEXT NOT NULL DEFAULT 'personal',enabled INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(account_id,method))",
- "CREATE TABLE IF NOT EXISTS self_signup_limits(bucket TEXT PRIMARY KEY,count INTEGER NOT NULL,day TEXT NOT NULL)"
+ "CREATE TABLE IF NOT EXISTS self_signup_limits(bucket TEXT PRIMARY KEY,count INTEGER NOT NULL,day TEXT NOT NULL)",
+ "CREATE TABLE IF NOT EXISTS self_bot_keys(account_id TEXT PRIMARY KEY REFERENCES self_accounts(id), key_hash TEXT NOT NULL UNIQUE, enabled INTEGER NOT NULL DEFAULT 0)",
+ "CREATE TABLE IF NOT EXISTS self_bot_claims(account_id TEXT NOT NULL REFERENCES self_accounts(id), order_id TEXT NOT NULL, method TEXT NOT NULL, txid TEXT NOT NULL, amount_paisa INTEGER NOT NULL, claimed_at TEXT DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(account_id,order_id), UNIQUE(account_id,method,txid))"
 ];
 async function setup(env){await env.DB.batch(schema.map(s=>stmt(env,s)));}
 async function data(req){if(!req.body)fail(400,'Missing body');const reader=req.body.getReader();let n=0;const chunks=[];while(true){const {done,value}=await reader.read();if(done)break;n+=value.length;if(n>8192){await reader.cancel();fail(413,'Request too large')}chunks.push(value)}const b=new Uint8Array(n);let i=0;for(const c of chunks){b.set(c,i);i+=c.length;}const text=new TextDecoder().decode(b);if((req.headers.get('Content-Type')||'').startsWith('application/json')){let x;try{x=JSON.parse(text)}catch{fail(400,'Invalid JSON')}if(!x||typeof x!=='object'||Array.isArray(x))fail(400,'Invalid JSON');return x;}return Object.fromEntries(new URLSearchParams(text));}
@@ -70,11 +73,38 @@ async function snapshot(env,a,u){
  const totals=await stmt(env,"SELECT COUNT(*) AS total,COALESCE(SUM(CASE WHEN status='verified' THEN amount_paisa ELSE 0 END),0) AS volume,COALESCE(SUM(CASE WHEN status='verified' THEN 1 ELSE 0 END),0) AS verified,COALESCE(SUM(CASE WHEN status='pending_review' THEN 1 ELSE 0 END),0) AS pending FROM self_payments WHERE account_id=? AND "+period,a.id).first();
  const p=await stmt(env,'SELECT method,txid,amount_paisa,status,reported_at FROM self_payments WHERE account_id=? AND '+period+(q?' AND txid=?':'')+' ORDER BY reported_at DESC,method,txid LIMIT 51 OFFSET ?',...(q?[a.id,q,page*50]:[a.id,page*50])).all();
  const m=await stmt(env,'SELECT method,account_number,account_type,enabled FROM self_methods WHERE account_id=?',a.id).all();
- return {ok:true,account_type:'personal_account',email:a.email,upload_key:await uploadKey(a.key),totals,payments:p.results.slice(0,50),has_more:p.results.length>50,page,range,methods:methods.map(method=>m.results.find(x=>x.method===method)||{method,account_number:'',account_type:'personal',enabled:0})};
+ const bot=await stmt(env,'SELECT enabled FROM self_bot_keys WHERE account_id=?',a.id).first();
+ return {ok:true,bot_enabled:bot?.enabled===1,account_type:'personal_account',email:a.email,upload_key:await uploadKey(a.key),totals,payments:p.results.slice(0,50),has_more:p.results.length>50,page,range,methods:methods.map(method=>m.results.find(x=>x.method===method)||{method,account_number:'',account_type:'personal',enabled:0})};
 }
 async function settings(env,a,d){const m=normalizeMethod(d.method),num=String(d.account_number||'').trim(),type=d.account_type,enabled=String(d.enabled)==='1'?1:0;if(!['personal','merchant'].includes(type))fail(422,'Invalid account type');const pattern=m==='rocket'?/^01[0-9]{9,10}$/:/^01[0-9]{9}$/;if((num&&!pattern.test(num))||(enabled&&!num))fail(422,'Enter valid account number');await stmt(env,'INSERT INTO self_methods(account_id,method,account_number,account_type,enabled) VALUES(?,?,?,?,?) ON CONFLICT(account_id,method) DO UPDATE SET account_number=excluded.account_number,account_type=excluded.account_type,enabled=excluded.enabled',a.id,m,num,type,enabled).run();}
 async function review(env,a,d){const m=normalizeMethod(d.method),t=txid(d.txid),decision=d.decision,ref=String(d.reference||'').trim();if(!['verified','rejected'].includes(decision)||d.confirmed!=='yes'||ref.length<3||ref.length>160)fail(422,'Confirm comparison with official payment record');const r=await stmt(env,"UPDATE self_payments SET status=?,reference=?,reviewed_at=CURRENT_TIMESTAMP WHERE account_id=? AND method=? AND txid=? AND status='pending_review'",decision,ref,a.id,m,t).run();if(r.meta.changes!==1)fail(409,'Report missing or already reviewed');}
 async function sms(req,env){const a=await uploader(req,env),d=await data(req),m=normalizeMethod(d.method),t=txid(d.txid),p=amount(d.amount);const r=await env.DB.batch([stmt(env,'INSERT OR IGNORE INTO self_payments(account_id,method,txid,amount_paisa) VALUES(?,?,?,?)',a.id,m,t,p),stmt(env,'SELECT amount_paisa,status FROM self_payments WHERE account_id=? AND method=? AND txid=?',a.id,m,t)]);const row=r[1].results[0];if(!row||row.amount_paisa!==p)fail(409,'Conflicting payment report');return json({ok:true,success:true,duplicate:r[0].meta.changes===0,payment_status:row.status});}
+async function botSettings(env,a,d){
+ if(d.action==='disable'){await stmt(env,'UPDATE self_bot_keys SET enabled=0 WHERE account_id=?',a.id).run();return {ok:true,bot_enabled:false};}
+ if(d.action!=='rotate')fail(422,'Invalid bot action');
+ const key='b1_'+random();
+ await stmt(env,'INSERT INTO self_bot_keys(account_id,key_hash,enabled) VALUES(?,?,1) ON CONFLICT(account_id) DO UPDATE SET key_hash=excluded.key_hash,enabled=1',a.id,await hash(key)).run();
+ return {ok:true,bot_enabled:true,bot_key:key};
+}
+async function botAuth(req,env){
+ const k=req.headers.get('x-bot-key')||'';if(!botPattern.test(k))fail(401,'Invalid bot key');
+ const a=await stmt(env,'SELECT b.account_id AS id FROM self_bot_keys b JOIN self_accounts a ON a.id=b.account_id WHERE b.key_hash=? AND b.enabled=1 AND a.enabled=1',await hash(k)).first();
+ if(!a)fail(401,'Invalid bot key');return a;
+}
+async function botClaim(req,env,a){
+ const d=await data(req),m=normalizeMethod(d.method),t=txid(d.txid),p=amount(d.amount),order=String(d.order_id||'').trim();
+ if(!/^[a-zA-Z0-9_.:-]{1,100}$/.test(order))fail(422,'Invalid order ID');
+ // Atomic claim only for an independently reviewed report and exact amount.
+ // Retrying same order returns the same claim; a second order cannot consume it.
+ const results=await env.DB.batch([
+ stmt(env,"INSERT OR IGNORE INTO self_bot_claims(account_id,order_id,method,txid,amount_paisa) SELECT account_id,?,method,txid,amount_paisa FROM self_payments WHERE account_id=? AND method=? AND txid=? AND amount_paisa=? AND status='verified'",order,a.id,m,t,p),
+ stmt(env,'SELECT order_id,method,txid,amount_paisa,claimed_at FROM self_bot_claims WHERE account_id=? AND order_id=?',a.id,order)
+ ]);
+ const row=results[1].results[0];
+ if(!row)fail(409,'Payment not reviewed, amount mismatch, or already claimed');
+ if(row.method!==m||row.txid!==t||row.amount_paisa!==p)fail(409,'Order already bound to another payment');
+ return json({ok:true,claim:row,duplicate:results[0].meta.changes===0,verification:'owner_reviewed',notice:'Apply credit idempotently in your bot database only after confirming the order belongs to the intended user.'});
+}
 async function csrf(env,a){return hash(env.ADMIN_KEY+':self-form:'+a.key_hash);}
 function webPage(s,token){
  const money=v=>'৳'+(Number(v||0)/100).toFixed(2);
@@ -92,6 +122,9 @@ export async function accountRoute(req,env){
   if(p==='/health'&&v==='GET'){await uploader(req,env);return json({ok:true,success:true,status:'online',database:'connected'});}
   if(p==='/api/sms'&&v==='POST')return await sms(req,env);
   if(p==='/api/mobile/dashboard'&&v==='GET'){const a=await auth(req,env);return json(await snapshot(env,a,u));}
+  if(p==='/api/self/bot/settings'&&v==='POST'){const a=await auth(req,env);return json(await botSettings(env,a,await data(req)));}
+  if(p==='/api/self/bot/methods'&&v==='GET'){const a=await botAuth(req,env);const m=await stmt(env,'SELECT method,account_number,account_type FROM self_methods WHERE account_id=? AND enabled=1 ORDER BY method',a.id).all();return json({ok:true,methods:m.results});}
+  if(p==='/api/self/bot/claim'&&v==='POST'){const a=await botAuth(req,env);return await botClaim(req,env,a);}
   if(p==='/api/self/settings'&&v==='POST'){const a=await auth(req,env);await settings(env,a,await data(req));return json({ok:true});}
   if(p==='/api/self/review'&&v==='POST'){const a=await auth(req,env);await review(env,a,await data(req));return json({ok:true});}
   if(['/account','/account/settings','/account/review'].includes(p)){
