@@ -269,10 +269,46 @@ async function webRoute(req,env,u){
  if(p==='/account/bot'){const b=await botSettings(env,a,d);const view=new URL(u.origin+'/account?view=api');return html(userPage(await snapshot(env,a,view),await webCsrf(env,a),view,b.bot_key||'','',hasPassword));}
  fail(404,'Not found');
 }
+// First-party website frontend on the InfinityFree domain; never expose admin or bot routes.
+const portalOrigin='https://bazerbd.infinityfree.me';
+const portalPaths=new Set(['/account','/account/login','/account/register','/account/logout','/account/settings','/account/review','/account/bot','/account/device','/account/password']);
+async function portalRoute(req,env,u){
+ const origin=req.headers.get('Origin');
+ if(origin!==portalOrigin)return json({ok:false,error:'Origin not allowed'},403);
+ const cors={'Access-Control-Allow-Origin':portalOrigin,'Vary':'Origin','Access-Control-Allow-Methods':'POST, OPTIONS','Access-Control-Allow-Headers':'Content-Type, Authorization','Access-Control-Max-Age':'600'};
+ const reply=(value,status=200)=>Response.json(value,{status,headers:{...headers,...cors}});
+ if(req.method==='OPTIONS')return new Response(null,{status:204,headers:{...headers,...cors}});
+ if(req.method!=='POST')return reply({ok:false,error:'Method not allowed'},405);
+ try{
+  const d=await data(req),target=new URL(String(d.path||'/account'),u.origin),verb=d.method==='POST'?'POST':'GET';
+  if(target.origin!==u.origin||!portalPaths.has(target.pathname)||target.hash)fail(404,'Unknown portal page');
+  if(verb==='GET'&&!['/account','/account/login','/account/register'].includes(target.pathname))fail(405,'Method not allowed');
+  if(verb==='POST'&&target.pathname==='/account')fail(405,'Method not allowed');
+  const bearer=req.headers.get('Authorization')||'';
+  if(bearer&&!/^Bearer [a-f0-9]{64}$/.test(bearer))fail(401,'Invalid session');
+  let token=bearer.slice(7),issued=false,location=target.pathname+target.search;
+  const make=(url,method,body)=>{const h=new Headers({'Origin':u.origin});const ip=req.headers.get('CF-Connecting-IP');if(ip)h.set('CF-Connecting-IP',ip);if(token)h.set('Cookie',cookieName+'='+token);if(method==='POST')h.set('Content-Type','application/json');return new Request(url,{method,headers:h,...(method==='POST'?{body:JSON.stringify(body||{})}:{})});};
+  let response=await webRoute(make(target,verb,d.fields),env,target);
+  const cookie=response.headers.get('Set-Cookie')||'';
+  if(cookie){const value=cookie.match(/^__Host-bazerbd=([a-f0-9]{64});/);token=value?value[1]:'';issued=true;}
+  if(response.status===303){
+   const next=new URL(response.headers.get('Location'),u.origin);
+   if(next.origin!==u.origin||!portalPaths.has(next.pathname))fail(503,'Invalid navigation');
+   if(next.pathname==='/account/login'){token='';issued=true;}
+   location=next.pathname+next.search;
+   response=await webRoute(make(next,'GET'),env,next);
+  }else if(response.ok&&verb==='POST'){
+   location=target.pathname==='/account/register'||target.pathname==='/account/device'?'/account?view=devices':target.pathname==='/account/bot'?'/account?view=api':location;
+  }
+  if(!(response.headers.get('Content-Type')||'').includes('text/html'))return reply({ok:false,error:'Unable to display this page'},response.status>=400?response.status:503);
+  return reply({ok:response.ok,html:await response.text(),path:location,...(issued?{token}:{})},response.status>=400?response.status:200);
+ }catch(e){return reply({ok:false,error:e.status?e.message:'Account service unavailable'},e.status||503);}
+}
 export async function accountRoute(req,env){
  const u=new URL(req.url),p=u.pathname,v=req.method,k=req.headers.get('x-device-key')||'';
  if(!p.startsWith('/api/self/')&&!p.startsWith('/account')&&!(p==='/api/mobile/dashboard'&&(k.startsWith('t1_')||k.startsWith('d1_')))&&!((p==='/health'||p==='/api/sms')&&k.startsWith('u1_')))return null;
  try{
+  if(p==='/api/self/portal')return await portalRoute(req,env,u);
   if(p==='/api/self/status'&&v==='GET')return json({ok:true,registration_enabled:env.SELF_SIGNUP==='enabled',service:'BazerBD Pay Accounts',version:'5'});
   if(p==='/api/self/signup'&&v==='POST')return await signup(req,env);
   if(p==='/health'&&v==='GET'){await uploader(req,env);return json({ok:true,success:true,status:'online',database:'connected'});}
