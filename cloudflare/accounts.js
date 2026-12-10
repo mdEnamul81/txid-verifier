@@ -231,6 +231,7 @@ async function webRoute(req,env,u){
  }
  const a=await session(req,env);
  if(!a)return new Response(null,{status:303,headers:{...headers,Location:'/account/login'}});
+ await setup(env);
  const hasPassword=!!await stmt(env,'SELECT account_id FROM self_web_passwords WHERE account_id=?',a.id).first();
  if(p==='/account'&&v==='GET')return html(userPage(await snapshot(env,a,u),await webCsrf(env,a),u,'','',hasPassword));
  if(v!=='POST')fail(405,'Method not allowed');
