@@ -10,7 +10,9 @@ const html=(v,status=200,extra={})=>new Response(v,{status,headers:{...headers,.
 const fail=(status,message)=>{throw Object.assign(new Error(message),{status})};
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const methods=['bkash','nagad','rocket'];
-const keyPattern=/^t1_[0-9a-f]{64}$/;
+const legacyPattern=/^t1_[0-9a-f]{64}$/;
+const keyPattern=/^(?:t1_[0-9a-f]{64}|d1_[0-9a-f]{32})$/;
+const newDeviceKey=()=> 'd1_'+random().slice(0,32);
 const uploadPattern=/^u1_[0-9a-f]{64}$/;
 const botPattern=/^b1_[0-9a-f]{64}$/;
 const normalizeEmail=v=>{const s=String(v??'').trim().toLowerCase();if(s.length>254||!/^[-a-z0-9._+]+@[a-z0-9.-]+\.[a-z]{2,}$/i.test(s))fail(422,'Invalid email');return s;};
@@ -25,7 +27,9 @@ export const schema=[
  "CREATE TABLE IF NOT EXISTS self_signup_limits(bucket TEXT PRIMARY KEY,count INTEGER NOT NULL,day TEXT NOT NULL)",
  "CREATE TABLE IF NOT EXISTS self_bot_keys(account_id TEXT PRIMARY KEY REFERENCES self_accounts(id), key_hash TEXT NOT NULL UNIQUE, enabled INTEGER NOT NULL DEFAULT 0)",
  "CREATE TABLE IF NOT EXISTS self_bot_claims(account_id TEXT NOT NULL REFERENCES self_accounts(id), order_id TEXT NOT NULL, method TEXT NOT NULL, txid TEXT NOT NULL, amount_paisa INTEGER NOT NULL, claimed_at TEXT DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(account_id,order_id), UNIQUE(account_id,method,txid))",
- "CREATE TABLE IF NOT EXISTS self_web_sessions(token_hash TEXT PRIMARY KEY,account_id TEXT NOT NULL REFERENCES self_accounts(id),expires INTEGER NOT NULL)"
+ "CREATE TABLE IF NOT EXISTS self_web_sessions(token_hash TEXT PRIMARY KEY,account_id TEXT NOT NULL REFERENCES self_accounts(id),expires INTEGER NOT NULL)",
+ "CREATE TABLE IF NOT EXISTS self_web_passwords(email TEXT PRIMARY KEY,account_id TEXT NOT NULL UNIQUE REFERENCES self_accounts(id),salt TEXT NOT NULL,digest TEXT NOT NULL)",
+ "CREATE TABLE IF NOT EXISTS self_login_limits(bucket TEXT PRIMARY KEY,count INTEGER NOT NULL,expires INTEGER NOT NULL)"
 ];
 async function setup(env){await env.DB.batch(schema.map(s=>stmt(env,s)));}
 async function data(req){if(!req.body)fail(400,'Missing body');const reader=req.body.getReader();let n=0;const chunks=[];while(true){const {done,value}=await reader.read();if(done)break;n+=value.length;if(n>8192){await reader.cancel();fail(413,'Request too large')}chunks.push(value)}const b=new Uint8Array(n);let i=0;for(const c of chunks){b.set(c,i);i+=c.length;}const text=new TextDecoder().decode(b);if((req.headers.get('Content-Type')||'').startsWith('application/json')){let x;try{x=JSON.parse(text)}catch{fail(400,'Invalid JSON')}if(!x||typeof x!=='object'||Array.isArray(x))fail(400,'Invalid JSON');return x;}return Object.fromEntries(new URLSearchParams(text));}
@@ -75,7 +79,7 @@ async function snapshot(env,a,u){
  const p=await stmt(env,'SELECT method,txid,amount_paisa,status,reported_at FROM self_payments WHERE account_id=? AND '+period+(q?' AND txid=?':'')+' ORDER BY reported_at DESC,method,txid LIMIT 51 OFFSET ?',...(q?[a.id,q,page*50]:[a.id,page*50])).all();
  const m=await stmt(env,'SELECT method,account_number,account_type,enabled FROM self_methods WHERE account_id=?',a.id).all();
  const bot=await stmt(env,'SELECT enabled FROM self_bot_keys WHERE account_id=?',a.id).first();
- return {ok:true,bot_enabled:bot?.enabled===1,account_type:'personal_account',email:a.email,...(a.key?{upload_key:await uploadKey(a.key)}:{}),totals,payments:p.results.slice(0,50),has_more:p.results.length>50,page,range,methods:methods.map(method=>m.results.find(x=>x.method===method)||{method,account_number:'',account_type:'personal',enabled:0})};
+ return {ok:true,bot_enabled:bot?.enabled===1,account_type:'personal_account',email:a.email,account_id:a.id,...(a.key?{upload_key:await uploadKey(a.key)}:{}),totals,payments:p.results.slice(0,50),has_more:p.results.length>50,page,range,methods:methods.map(method=>m.results.find(x=>x.method===method)||{method,account_number:'',account_type:'personal',enabled:0})};
 }
 async function settings(env,a,d){const m=normalizeMethod(d.method),num=String(d.account_number||'').trim(),type=d.account_type,enabled=String(d.enabled)==='1'?1:0;if(!['personal','merchant'].includes(type))fail(422,'Invalid account type');const pattern=m==='rocket'?/^01[0-9]{9,10}$/:/^01[0-9]{9}$/;if((num&&!pattern.test(num))||(enabled&&!num))fail(422,'Enter valid account number');await stmt(env,'INSERT INTO self_methods(account_id,method,account_number,account_type,enabled) VALUES(?,?,?,?,?) ON CONFLICT(account_id,method) DO UPDATE SET account_number=excluded.account_number,account_type=excluded.account_type,enabled=excluded.enabled',a.id,m,num,type,enabled).run();}
 async function review(env,a,d){const m=normalizeMethod(d.method),t=txid(d.txid),decision=d.decision,ref=String(d.reference||'').trim();if(!['verified','rejected'].includes(decision)||d.confirmed!=='yes'||ref.length<3||ref.length>160)fail(422,'Confirm comparison with official payment record');const r=await stmt(env,"UPDATE self_payments SET status=?,reference=?,reviewed_at=CURRENT_TIMESTAMP WHERE account_id=? AND method=? AND txid=? AND status='pending_review'",decision,ref,a.id,m,t).run();if(r.meta.changes!==1)fail(409,'Report missing or already reviewed');}
@@ -115,6 +119,54 @@ function webPage(s,token){
  const reports=s.payments.map(p=>'<article><b>'+esc(p.method.toUpperCase())+' · '+money(p.amount_paisa)+'</b><p>TXID: '+esc(p.txid)+' · '+esc(p.status)+'</p><small>'+esc(p.reported_at)+' UTC</small>'+(p.status==='pending_review'?'<details><summary>Review official record</summary><form method="post" action="/account/review">'+hidden+'<input type="hidden" name="method" value="'+esc(p.method)+'"><input type="hidden" name="txid" value="'+esc(p.txid)+'"><input name="reference" required placeholder="Official record reference"><label><input type="checkbox" name="confirmed" value="yes" required> Checked official record</label><select name="decision"><option value="verified">Verified</option><option value="rejected">Rejected</option></select><button>Save review</button></form></details>':'')+'</article>').join('');
  return '<!doctype html><html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>BazerBD Pay Account</title><style>body{font:15px system-ui;background:#f5f6f8;color:#263140;margin:0}header,main{max-width:900px;margin:auto;padding:16px}header{font-size:24px;font-weight:700;background:white}article,form{background:white;border:1px solid #eadaca;border-radius:10px;padding:14px;margin:10px 0}input,select,button{font:inherit;border:1px solid #ccc;border-radius:6px;padding:9px;max-width:100%;box-sizing:border-box;margin:4px}button{background:#b95412;color:white;border:none}h2{margin:4px 0}small{color:#637080}a{color:#aa4d11}</style><header>BazerBD Pay · My account</header><main><p>'+esc(s.email)+' (email not verified)</p><p>Private account — only your own transaction reports.</p>'+cards+'<h2>Payment Settings</h2>'+settings+'<h2>Transaction History</h2><form method="get" action="/account"><select name="range">'+['today','7d','30d','all'].map(x=>'<option '+(x===s.range?'selected':'')+'>'+x+'</option>').join('')+'</select><input name="q" placeholder="Exact TXID"><button>Search</button></form>'+ (reports||'<p>No payment reports.</p>')+'<p>Page '+(s.page+1)+'</p>'+(s.page>0?'<a href="/account?range='+esc(s.range)+'&amp;page='+(s.page-1)+'">Previous</a> ':'')+(s.has_more?'<a href="/account?range='+esc(s.range)+'&amp;page='+(s.page+1)+'">Next</a>':'')+'<p>SMS is not proof of settlement. No automatic balance credit.</p></main></html>';
 }
+function passwordInput(v){const p=String(v??'');if(p.length<12||p.length>128||enc.encode(p).length>512)fail(422,'Choose a BazerBD password of 12 to 128 characters');if(keyPattern.test(p))fail(422,'Choose a password different from your device key');return p;}
+async function passwordDigest(env,password,salt){
+ if(typeof env.ADMIN_KEY!=='string'||env.ADMIN_KEY.length<32)fail(503,'Password service not configured');
+ const pepper=await crypto.subtle.importKey('raw',enc.encode(env.ADMIN_KEY),{name:'HMAC',hash:'SHA-256'},false,['sign']);
+ const secret=await crypto.subtle.sign('HMAC',pepper,enc.encode('bazerbd-web-password-v1:'+password));
+ const k=await crypto.subtle.importKey('raw',secret,'PBKDF2',false,['deriveBits']);
+ const bits=await crypto.subtle.deriveBits({name:'PBKDF2',hash:'SHA-256',salt:enc.encode(salt),iterations:100000},k,256);
+ return Array.from(new Uint8Array(bits),x=>x.toString(16).padStart(2,'0')).join('');
+}
+function equal(a,b){if(a.length!==b.length)return false;let diff=0;for(let i=0;i<a.length;i++)diff|=a.charCodeAt(i)^b.charCodeAt(i);return diff===0;}
+async function limitPassword(req,env){
+ const ip=req.headers.get('CF-Connecting-IP');if(!ip)fail(503,'Login service unavailable');
+ const bucket=Math.floor(Date.now()/600000),id=await hash(env.ADMIN_KEY+':login:'+bucket+':'+ip);
+ const r=await env.DB.batch([stmt(env,'DELETE FROM self_login_limits WHERE expires<?',bucket),stmt(env,'INSERT INTO self_login_limits(bucket,count,expires) VALUES(?,1,?) ON CONFLICT(bucket) DO UPDATE SET count=count+1 WHERE count<10',id,bucket+1)]);
+ if(r[1].meta.changes!==1)fail(429,'Too many attempts. Try again later.');
+}
+async function signupPassword(req,env,e,p){
+ if(env.SELF_SIGNUP!=='enabled')fail(503,'Account registration is not enabled yet');
+ await limitPassword(req,env);
+ if(await stmt(env,'SELECT account_id FROM self_web_passwords WHERE email=?',e).first())fail(409,'Account already exists. Sign in instead.');
+ // An existing key-only account is never linked by email alone.
+ if(await stmt(env,'SELECT id FROM self_accounts WHERE email=?',e).first())fail(409,'Existing account: sign in using your previous Account Device Key, then set a website password in Profile.');
+ const salt=random().slice(0,32),digest=await passwordDigest(env,p,salt),key=newDeviceKey(),id=crypto.randomUUID(),kh=await hash(key),uh=await hash(await uploadKey(key));
+ const ip=req.headers.get('CF-Connecting-IP'),day=new Date().toISOString().slice(0,10),bucket='ip:'+await hash(env.ADMIN_KEY+':'+day+':'+ip),global='global:'+day;
+ const limits=await env.DB.batch([stmt(env,"DELETE FROM self_signup_limits WHERE day < date('now','-2 days')"),stmt(env,'INSERT INTO self_signup_limits(bucket,count,day) VALUES(?,1,?) ON CONFLICT(bucket) DO UPDATE SET count=count+1 WHERE count<5',bucket,day),stmt(env,'INSERT INTO self_signup_limits(bucket,count,day) VALUES(?,1,?) ON CONFLICT(bucket) DO UPDATE SET count=count+1 WHERE count<50',global,day)]);
+ if(limits[1].meta.changes!==1||limits[2].meta.changes!==1)fail(429,'Daily registration limit reached');
+ try{
+ await env.DB.batch([stmt(env,'INSERT INTO self_accounts(id,email,key_hash,upload_hash) SELECT ?,?,?,? WHERE (SELECT COUNT(*) FROM self_accounts)<500 AND NOT EXISTS(SELECT 1 FROM self_accounts WHERE email=?)',id,e,kh,uh,e),stmt(env,'INSERT INTO self_web_passwords(email,account_id,salt,digest) VALUES(?,?,?,?)',e,id,salt,digest)]);
+ }catch{fail(409,'Account exists or registration capacity reached');}
+ return {a:{id,email:e,key_hash:kh},key};
+}
+async function loginPassword(req,env,e,p){
+ await limitPassword(req,env);
+ const row=await stmt(env,'SELECT a.id,a.email,a.key_hash,w.salt,w.digest FROM self_web_passwords w JOIN self_accounts a ON a.id=w.account_id WHERE w.email=? AND a.enabled=1',e).first();
+ if(legacyPattern.test(p)){
+  const old=await stmt(env,'SELECT a.id,a.email,a.key_hash FROM self_accounts a LEFT JOIN self_web_passwords w ON a.id=w.account_id WHERE a.key_hash=? AND a.email=? AND a.enabled=1 AND w.account_id IS NULL',await hash(p),e).first();
+  if(old)return old;
+ }
+ const guess=await passwordDigest(env,p,row?.salt||'0'.repeat(32));
+ if(!row||!equal(guess,row.digest))fail(401,'Invalid email or website password');
+ return row;
+}
+async function setWebsitePassword(env,a,d){
+ const p=passwordInput(d.password);if(p!==d.confirm_password)fail(422,'Passwords do not match');
+ if(await stmt(env,'SELECT account_id FROM self_web_passwords WHERE account_id=?',a.id).first())fail(409,'Website password is already set');
+ const salt=random().slice(0,32),digest=await passwordDigest(env,p,salt);
+ try{await stmt(env,'INSERT INTO self_web_passwords(email,account_id,salt,digest) VALUES(?,?,?,?)',a.email,a.id,salt,digest).run()}catch{fail(409,'Email already has a website password account');}
+}
 const cookieName='__Host-bazerbd';
 const sessionToken=req=>{const v=(req.headers.get('Cookie')||'').split(';').map(s=>s.trim()).find(s=>s.startsWith(cookieName+'='))?.slice(cookieName.length+1)||'';return /^[a-f0-9]{64}$/.test(v)?v:'';};
 async function session(req,env){
@@ -137,10 +189,9 @@ const css=`*{box-sizing:border-box}body{margin:0;font:15px system-ui,sans-serif;
 function page(content,title='BazerBD Pay'){return '<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>'+esc(title)+'</title><style>'+css+'</style>'+content+'</html>';}
 const brand='<div class="brand"><i>৳</i><div>Bazer<span>BD</span> Pay</div></div>';
 function authPage(register=false,error=''){
- const password=register?'t1_'+random():'';
- return page('<div class="auth"><section class="login">'+brand+'<h1>'+(register?'Create your account':'Welcome back')+'</h1><p class="muted">'+(register?'Register once. Use the same account in the app.':'Sign in to manage your payment reports.')+'</p>'+(error?'<div class="error">'+esc(error)+'</div>':'')+'<form method="post" action="/account/'+(register?'register':'login')+'"><label>Gmail / Email address<input name="email" type="email" required maxlength="254" autocomplete="email" placeholder="you@gmail.com"></label><label>'+(register?'Generated account password':'Account password')+'<input name="key" '+(register?'readonly value="'+password+'"':'type="password" autocomplete="current-password" placeholder="Enter your account password"')+' required maxlength="67"></label>'+(register?'<p class="note">Copy and save this password now. It is your BazerBD Account Device Key. Do not use your Gmail password. No email verification or password recovery is available.</p><label class="inline"><input type="checkbox" name="saved" value="yes" required> I have saved my account password.</label>':'')+'<button>'+(register?'Create Account':'Sign In')+'</button></form><p class="note">'+(register?'Already registered? <a href="/account/login">Sign in</a>':'New user? <a href="/account/register">Create an account</a>')+'</p><p class="note"><a href="/downloads/bazerbd-pay-accounts.apk">Download Android app</a></p></section></div>');
+ return page('<div class="auth"><section class="login">'+brand+'<h1>'+(register?'Create your account':'Welcome back')+'</h1><p class="muted">'+(register?'Create your own website password. Connect your phone from Profile.':'Sign in to your payment account.')+'</p>'+(error?'<div class="error">'+esc(error)+'</div>':'')+'<form method="post" action="/account/'+(register?'register':'login')+'"><label>Account Email<input name="email" type="email" required maxlength="254" autocomplete="email" placeholder="you@gmail.com"></label><label>Password<input name="password" type="password" required '+(register?'minlength="12" autocomplete="new-password"':'autocomplete="current-password"')+' maxlength="128" placeholder="'+(register?'Choose a strong password':'Enter your BazerBD password')+'"></label>'+(register?'<label>Confirm Password<input name="confirm_password" type="password" required minlength="12" maxlength="128" autocomplete="new-password" placeholder="Repeat password"></label><p class="note">Use at least 12 characters. Do not use your Gmail password. Email ownership is not verified; email recovery is not available.</p>':'<p class="note">Existing key-only account? Your old t1_ key still works until you set a separate website password in Profile.</p>')+'<button>'+(register?'Create Account':'Sign In')+'</button></form><p class="note">'+(register?'Already registered? <a href="/account/login">Sign in</a>':'New user? <a href="/account/register">Create an account</a>')+'</p><p class="note"><a href="/downloads/bazerbd-pay-accounts.apk">Download Android app</a></p></section></div>');
 }
-function userPage(s,token,u,newBotKey=''){
+function userPage(s,token,u,newBotKey='',newDevice='',hasPassword=false){
  const view=['home','wallets','analytics','profile'].includes(u.searchParams.get('view'))?u.searchParams.get('view'):'home';
  const links=[['home','⌂','Dashboard'],['wallets','↔','Gateway'],['analytics','▥','Analytics'],['profile','●','Profile']];
  const nav=links.map(([id,i,label])=>'<a class="'+(id===view?'active':'')+'" href="/account?view='+id+'"><span>'+i+'</span> '+label+'</a>').join('');
@@ -155,7 +206,7 @@ function userPage(s,token,u,newBotKey=''){
  const q=esc((u.searchParams.get('q')||'').slice(0,64));
  const href='/account?view='+view+'&amp;range='+s.range+'&amp;q='+encodeURIComponent(u.searchParams.get('q')||'')+'&amp;page=';
  const history='<section class="card"><h2>Recent Transactions</h2><form class="filters" method="get" action="/account"><input type="hidden" name="view" value="'+view+'"><label>Period<select name="range">'+['today','7d','30d','all'].map(x=>'<option '+(x===s.range?'selected':'')+'>'+x+'</option>').join('')+'</select></label><label>TXID<input name="q" value="'+q+'" placeholder="Exact TXID"></label><button>Apply</button></form>'+(reports||'<p class="note">No transactions yet.</p>')+'<p class="note">Page '+(s.page+1)+' '+(s.page>0?'<a href="'+href+(s.page-1)+'">Previous</a> ':'')+(s.has_more?'<a href="'+href+(s.page+1)+'">Next</a>':'')+'</p></section>';
- const profile='<section class="card"><h2>Account</h2><p>'+esc(s.email)+'</p><p class="note">Email is not verified. Use the same saved account password in Android. No recovery by email.</p><a class="button" href="/downloads/bazerbd-pay-accounts.apk">Download Android APK</a>'+logout+'</section><section class="card"><h2>Bot API</h2><p>Status: '+(s.bot_enabled?'Enabled':'Disabled')+'</p>'+(newBotKey?'<p>Copy this key now; it will not be shown again.</p><span class="secret">'+esc(newBotKey)+'</span>':'')+'<form method="post" action="/account/bot">'+hidden+'<button name="action" value="rotate">Generate / rotate key</button> <button class="secondary" name="action" value="disable">Disable</button></form><p class="note">Existing bots must integrate the API once. Claims require independent payment review. No automatic credit from SMS alone.</p></section>';
+ const profile='<section class="card"><h2>Account</h2><p>'+esc(s.email)+'</p><p class="note">Email is not verified. Use your website password here and a separate device authorization key in the Android app. No email recovery.</p><a class="button" href="/downloads/bazerbd-pay-accounts.apk">Download Android APK</a>'+logout+'</section><section class="card"><h2>Device Authorization</h2><p class="note">Use your account email and this separate key in the Android app.</p>'+(newDevice?'<p>Copy and save this key privately. It is shown only once.</p><span class="secret">'+esc(newDevice)+'</span>':'')+'<form method="post" action="/account/device">'+hidden+'<p class="note">Generating a replacement key revokes the previous device key and SMS upload key. Sync pending reports first.</p><label class="inline"><input type="checkbox" name="confirm" value="yes" required> I understand the old device will disconnect.</label><p><button>Generate Device Key</button></p></form></section>'+(!hasPassword?'<section class="card"><h2>Set website password</h2><form method="post" action="/account/password">'+hidden+'<input name="password" type="password" required minlength="12" maxlength="128" placeholder="New website password" autocomplete="new-password"><input name="confirm_password" type="password" required minlength="12" maxlength="128" placeholder="Confirm password" autocomplete="new-password"><button>Save password</button></form></section>':'')+'<section class="card"><h2>Bot API</h2><p>Status: '+(s.bot_enabled?'Enabled':'Disabled')+'</p>'+(newBotKey?'<p>Copy this key now; it will not be shown again.</p><span class="secret">'+esc(newBotKey)+'</span>':'')+'<form method="post" action="/account/bot">'+hidden+'<button name="action" value="rotate">Generate / rotate key</button> <button class="secondary" name="action" value="disable">Disable</button></form><p class="note">Existing bots must integrate the API once. Claims require independent payment review. No automatic credit from SMS alone.</p></section>';
  const content=view==='wallets'?'<h1>Payment Gateway</h1><div class="wallets">'+wallets+'</div>':view==='profile'?profile:'<section class="welcome"><h1>'+(view==='analytics'?'Payment Analytics':'Welcome back')+'</h1><p class="muted">Manage your personal payment reports.</p></section><div class="metrics">'+metrics+'</div><section class="card"><h2>Payment Activity</h2><small>'+esc(s.range)+' · status breakdown</small>'+activity+'</section>'+history;
  return page('<div class="shell"><aside>'+brand+'<nav>'+nav+'</nav>'+logout+'</aside><main><header><b>BazerBD Pay</b><a href="/account?view=profile">My account</a></header>'+content+'<p class="note">Personal payment reports. SMS is not proof of settlement.</p></main><div class="bottom">'+nav+'</div></div>');
 }
@@ -167,24 +218,21 @@ async function webRoute(req,env,u){
   if(v!=='POST')fail(405,'Method not allowed');
   formOrigin(req,u);
   try{
-   const d=await data(req),e=normalizeEmail(d.email),k=String(d.key||'');
-   if(!keyPattern.test(k))fail(422,'Enter your complete BazerBD account password');
+   const d=await data(req),e=normalizeEmail(d.email),password=String(d.password??d.key??'');
+   if(!password||password.length>128||enc.encode(password).length>512)fail(422,'Enter your BazerBD password');
    await setup(env);
-   if(reg){
-    if(d.saved!=='yes')fail(422,'Save your generated password before registration');
-    const h=new Headers(req.headers);h.set('Content-Type','application/json');
-    const signupReq=new Request(u.origin+'/api/self/signup',{method:'POST',headers:h,body:JSON.stringify({email:e,key:k})});
-    await signup(signupReq,env);
-   }
-   const a=await stmt(env,'SELECT id,email,key_hash FROM self_accounts WHERE key_hash=? AND email=? AND enabled=1',await hash(k),e).first();
-   if(!a)fail(401,'Invalid email or account password');
+   let a,newKey='';
+   if(reg){const pw=passwordInput(password);if(pw!==d.confirm_password)fail(422,'Passwords do not match');const created=await signupPassword(req,env,e,pw);a=created.a;newKey=created.key;}
+   else a=await loginPassword(req,env,e,password);
    const se=await startSession(env,a,req);
+   if(reg){const view=new URL(u.origin+'/account?view=profile');return html(userPage(await snapshot(env,se.account,view),await webCsrf(env,se.account),view,'',newKey,true),201,{'Set-Cookie':se.cookie});}
    return new Response(null,{status:303,headers:{...headers,'Set-Cookie':se.cookie,Location:'/account'}});
   }catch(e){return html(authPage(reg,e.status?e.message:'Account service unavailable'),e.status||503);}
  }
  const a=await session(req,env);
- if(!a){return new Response(null,{status:303,headers:{...headers,Location:'/account/login'}});}
- if(p==='/account'&&v==='GET')return html(userPage(await snapshot(env,a,u),await webCsrf(env,a),u));
+ if(!a)return new Response(null,{status:303,headers:{...headers,Location:'/account/login'}});
+ const hasPassword=!!await stmt(env,'SELECT account_id FROM self_web_passwords WHERE account_id=?',a.id).first();
+ if(p==='/account'&&v==='GET')return html(userPage(await snapshot(env,a,u),await webCsrf(env,a),u,'','',hasPassword));
  if(v!=='POST')fail(405,'Method not allowed');
  formOrigin(req,u);const d=await data(req);if(d.csrf!==await webCsrf(env,a))fail(403,'Invalid form token');
  if(p==='/account/logout'){
@@ -193,14 +241,21 @@ async function webRoute(req,env,u){
  }
  if(p==='/account/settings'){await settings(env,a,d);return new Response(null,{status:303,headers:{...headers,Location:'/account?view=wallets'}});}
  if(p==='/account/review'){await review(env,a,d);return new Response(null,{status:303,headers:{...headers,Location:'/account?view=analytics'}});}
- if(p==='/account/bot'){const b=await botSettings(env,a,d);const view=new URL(u.origin+'/account?view=profile');return html(userPage(await snapshot(env,a,view),await webCsrf(env,a),view,b.bot_key||''));}
+ if(p==='/account/password'){await setWebsitePassword(env,a,d);return new Response(null,{status:303,headers:{...headers,Location:'/account?view=profile'}});}
+ if(p==='/account/device'){
+  if(!hasPassword)fail(409,'Set a website password before replacing your device key');
+  if(d.confirm!=='yes')fail(422,'Confirm device key replacement');
+  const k=newDeviceKey();await stmt(env,'UPDATE self_accounts SET key_hash=?,upload_hash=? WHERE id=? AND enabled=1',await hash(k),await hash(await uploadKey(k)),a.id).run();
+  const view=new URL(u.origin+'/account?view=profile');return html(userPage(await snapshot(env,a,view),await webCsrf(env,a),view,'',k,true));
+ }
+ if(p==='/account/bot'){const b=await botSettings(env,a,d);const view=new URL(u.origin+'/account?view=profile');return html(userPage(await snapshot(env,a,view),await webCsrf(env,a),view,b.bot_key||'','',hasPassword));}
  fail(404,'Not found');
 }
 export async function accountRoute(req,env){
  const u=new URL(req.url),p=u.pathname,v=req.method,k=req.headers.get('x-device-key')||'';
- if(!p.startsWith('/api/self/')&&!p.startsWith('/account')&&!(p==='/api/mobile/dashboard'&&k.startsWith('t1_'))&&!((p==='/health'||p==='/api/sms')&&k.startsWith('u1_')))return null;
+ if(!p.startsWith('/api/self/')&&!p.startsWith('/account')&&!(p==='/api/mobile/dashboard'&&(k.startsWith('t1_')||k.startsWith('d1_')))&&!((p==='/health'||p==='/api/sms')&&k.startsWith('u1_')))return null;
  try{
-  if(p==='/api/self/status'&&v==='GET')return json({ok:true,registration_enabled:env.SELF_SIGNUP==='enabled',service:'BazerBD Pay Accounts',version:'3'});
+  if(p==='/api/self/status'&&v==='GET')return json({ok:true,registration_enabled:env.SELF_SIGNUP==='enabled',service:'BazerBD Pay Accounts',version:'5'});
   if(p==='/api/self/signup'&&v==='POST')return await signup(req,env);
   if(p==='/health'&&v==='GET'){await uploader(req,env);return json({ok:true,success:true,status:'online',database:'connected'});}
   if(p==='/api/sms'&&v==='POST')return await sms(req,env);
@@ -210,7 +265,7 @@ export async function accountRoute(req,env){
   if(p==='/api/self/bot/claim'&&v==='POST'){const a=await botAuth(req,env);return await botClaim(req,env,a);}
   if(p==='/api/self/settings'&&v==='POST'){const a=await auth(req,env);await settings(env,a,await data(req));return json({ok:true});}
   if(p==='/api/self/review'&&v==='POST'){const a=await auth(req,env);await review(env,a,await data(req));return json({ok:true});}
-  if(['/account','/account/login','/account/register','/account/logout','/account/settings','/account/review','/account/bot'].includes(p))return await webRoute(req,env,u);
+  if(['/account','/account/login','/account/register','/account/logout','/account/settings','/account/review','/account/bot','/account/device','/account/password'].includes(p))return await webRoute(req,env,u);
   fail(404,'Not found');
  }catch(e){return json({ok:false,success:false,error:e.status?e.message:'Account service unavailable'},e.status||503);}
 }
