@@ -14,12 +14,14 @@ const last=db.prepare('select last_seen from self_accounts').get().last_seen;ok(
 [s,j]=await call('/api/sms','POST',H,{method:'bkash',txid:'AB12CD34EF',amount:'100.00'});ok(s===200&&j.payment_status==='pending_review','pending when method disabled');
 // enable method via dashboard settings
 [s,j]=await call('/api/self/settings','POST',{'x-device-key':key,'x-login-email':'a@b.com'},{method:'bkash',account_number:'01712345678',account_type:'personal',enabled:'1'});ok(s===200,'settings '+s+JSON.stringify(j));
-[s,j]=await call('/api/sms','POST',H,{method:'bkash',txid:'XY99ZZ11AA',amount:'250'});ok(s===200&&j.payment_status==='verified','auto-verified '+JSON.stringify(j));
+[s,j]=await call('/api/sms','POST',H,{method:'bkash',txid:'XY99ZZ11AA',amount:'250'});ok(s===200&&j.payment_status==='pending_review','SMS awaits independent review '+JSON.stringify(j));
 [s,j]=await call('/api/sms','POST',H,{method:'bkash',txid:'XY99ZZ11AA',amount:'250'});ok(j.duplicate===true,'duplicate report idempotent');
 [s,j]=await call('/api/sms','POST',H,{method:'bkash',txid:'XY99ZZ11AA',amount:'999'});ok(s===409,'conflicting amount rejected');
 // bot
 [s,j]=await call('/api/self/bot/settings','POST',{'x-device-key':key,'x-login-email':'a@b.com'},{action:'create'});ok(s===200&&j.bot_key,'bot key '+JSON.stringify(j));
 const B={'x-bot-key':j.bot_key};
+[s,j]=await call('/api/self/bot/claim','POST',B,{order_id:'o1',method:'bkash',txid:'XY99ZZ11AA',amount:'250'});ok(s===409,'unreviewed SMS cannot credit');
+[s,j]=await call('/api/self/review','POST',{'x-device-key':key,'x-login-email':'a@b.com'},{method:'bkash',txid:'XY99ZZ11AA',decision:'verified',reference:'official-test-record',confirmed:'yes'});ok(s===200,'independent review accepted');
 [s,j]=await call('/api/self/bot/claim','POST',B,{order_id:'o1',method:'bkash',txid:'XY99ZZ11AA',amount:'250'});ok(s===200&&j.claim&&!j.duplicate,'claim ok '+JSON.stringify(j));
 [s,j]=await call('/api/self/bot/claim','POST',B,{order_id:'o2',method:'bkash',txid:'XY99ZZ11AA',amount:'250'});ok(s===409,'same TXID, new order rejected');
 [s,j]=await call('/api/self/bot/claim','POST',B,{order_id:'o1',method:'bkash',txid:'XY99ZZ11AA',amount:'250'});ok(s===200&&j.duplicate===true,'same order retry flagged duplicate');
