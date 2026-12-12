@@ -421,7 +421,7 @@ internal fun MobileDashboardRoot(activity: MainActivity, resumeTick: Int) {
                             Text("Transactions", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
                                 listOf("today" to "Today", "7d" to "7 days", "30d" to "30 days", "all" to "All").forEach { (id, label) ->
-                                    FilterChip(selected = range == id, onClick = { load(loginEmail, loginKey, id, query.trim(), 0) }, enabled = !busy, label = { Text(label, style = MaterialTheme.typography.labelSmall) }, colors = NavigationBarItemDefaults.colors(selectedIconColor = Color(0xFF1675C1), selectedTextColor = Color(0xFF1675C1), indicatorColor = Color(0xFFE2F1FC)))
+                                    FilterChip(selected = range == id, onClick = { load(loginEmail, loginKey, id, query.trim(), 0) }, enabled = !busy, label = { Text(label, style = MaterialTheme.typography.labelSmall) })
                                 }
                             }
                             OutlinedTextField(query, { query = it.take(64) }, singleLine = true, enabled = !busy, label = { Text("Search Transaction ID") }, modifier = Modifier.fillMaxWidth())
@@ -455,7 +455,7 @@ internal fun MobileDashboardRoot(activity: MainActivity, resumeTick: Int) {
                         }
                         NavigationBar(containerColor = Color.White, tonalElevation = 0.dp) {
                             listOf(Triple("dashboard","⌂","Home"), Triple("gateway","↔","Gateway"), Triple("analytics","▥","Analytics"), Triple("profile","●","Profile")).forEach { (id, glyph, label) ->
-                                NavigationBarItem(selected = panel == id || (id == "profile" && panel in listOf("payments","bot")), enabled = !busy, onClick = { panel = id; if (id == "profile") load(loginEmail, loginKey, range, appliedQuery, page) }, icon = { Text(glyph, style = MaterialTheme.typography.titleLarge) }, label = { Text(label, style = MaterialTheme.typography.labelSmall) })
+                                NavigationBarItem(selected = panel == id || (id == "profile" && panel in listOf("payments","bot")), enabled = !busy, onClick = { panel = id; if (id == "profile") load(loginEmail, loginKey, range, appliedQuery, page) }, icon = { Text(glyph, style = MaterialTheme.typography.titleLarge) }, label = { Text(label, style = MaterialTheme.typography.labelSmall) }, colors = NavigationBarItemDefaults.colors(selectedIconColor = Color(0xFF1675C1), selectedTextColor = Color(0xFF1675C1), indicatorColor = Color(0xFFE2F1FC)))
                             }
                         }
                     }
