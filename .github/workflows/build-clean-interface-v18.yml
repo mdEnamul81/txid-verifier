@@ -1,16 +1,21 @@
-name: Test build and publish skpay v5.4.0
+name: Test build skpay v5.5.0 (publish only after tests, manual)
 
 on:
   push:
-    branches: [clean-interface-v18]
+    branches: [clean-interface-v18, skpay-v550-fix]
     paths:
       - 'android-dashboard/**'
       - 'cloudflare/**'
       - '.github/workflows/build-clean-interface-v18.yml'
   workflow_dispatch:
+    inputs:
+      publish:
+        description: 'After ALL tests and the build pass, replace the production APK (type "yes")'
+        required: false
+        default: 'no'
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -24,8 +29,13 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+
+      # Existing security tests stay unchanged and must pass before anything is built.
       - name: Test account isolation and bot claims
-        run: node --experimental-sqlite --test cloudflare/accounts.test.mjs
+        run: |
+          set -euo pipefail
+          node --experimental-sqlite --test cloudflare/accounts.test.mjs
+          node --experimental-sqlite cloudflare/gateway.test.mjs
 
       - name: Extract Android source
         shell: bash
@@ -54,7 +64,8 @@ jobs:
           import os, shutil
           root = Path(os.environ["PROJECT_DIR"])
           src = root / "app/src/main/java/com/txid/verifier"
-          shutil.copyfile("android-dashboard/MobileDashboard.kt", src / "MobileDashboard.kt")
+          for name in ("MobileDashboard.kt", "Api.kt", "SyncWorker.kt", "Prefs.kt", "Db.kt"):
+              shutil.copyfile("android-dashboard/" + name, src / name)
           f = src / "MainActivity.kt"
           s = f.read_text()
           old = "setContent { AppRoot(this, resumeTick.intValue) }"
@@ -63,7 +74,7 @@ jobs:
           g = root / "app/build.gradle.kts"
           s = g.read_text()
           assert "versionCode = 1" in s and 'versionName = "1.0.0"' in s
-          g.write_text(s.replace("versionCode = 1", "versionCode = 14").replace('versionName = "1.0.0"', 'versionName = "5.4.0"').replace('applicationId = "com.txid.verifier"', 'applicationId = "com.txid.verifier.accounts"'))
+          g.write_text(s.replace("versionCode = 1", "versionCode = 15").replace('versionName = "1.0.0"', 'versionName = "5.5.0"').replace('applicationId = "com.txid.verifier"', 'applicationId = "com.txid.verifier.accounts"'))
           manifest = root / "app/src/main/AndroidManifest.xml"
           manifest.write_text(manifest.read_text().replace('android:label="TXID Verifier"', 'android:label="skpay"'))
           PY
@@ -86,22 +97,14 @@ jobs:
         with:
           gradle-version: '8.9'
 
-      - name: Build debug APK
+      - name: Build debug APK (test build)
         shell: bash
         run: |
           set -euo pipefail
           cd "$PROJECT_DIR"
-          gradle assembleDebug --no-daemon --stacktrace
+          gradle assembleDebug --no-daemon --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
 
-      - uses: actions/upload-artifact@v4
-        with:
-          name: skpay-v540-apk
-          path: source/**/build/outputs/apk/debug/*.apk
-          if-no-files-found: error
-          retention-days: 14
-
-
-      - name: Publish renamed APK to existing production branch
+      - name: Check APK and version (5.5.0 / 15)
         shell: bash
         run: |
           set -euo pipefail
@@ -111,6 +114,59 @@ jobs:
           unzip -tq "$apk"
           unzip -Z1 "$apk" | grep -Fx AndroidManifest.xml
           test "$(stat -c%s "$apk")" -lt 26214400
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          cp "$apk" "$GITHUB_WORKSPACE/out/skpay-5.5.0-test.apk"
+          aapt2="$(find "${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}/build-tools" -name aapt2 -type f 2>/dev/null | sort | tail -n 1 || true)"
+          if [ -n "$aapt2" ]; then
+            "$aapt2" dump badging "$apk" | tee "$GITHUB_WORKSPACE/badging.txt" | head -n 3
+            grep -q "versionCode='15'" "$GITHUB_WORKSPACE/badging.txt"
+            grep -q "versionName='5.5.0'" "$GITHUB_WORKSPACE/badging.txt"
+          else
+            echo "::warning::aapt2 not found, version check skipped"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: skpay-v550-apk
+          path: out/skpay-5.5.0-test.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: skpay-v550-build-log
+          path: |
+            build.log
+            badging.txt
+          if-no-files-found: warn
+          retention-days: 14
+
+  # Runs only by hand, only after the job above passed. Never runs on push.
+  publish:
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.publish == 'yes'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: skpay-v550-apk
+          path: apk
+
+      - name: Publish tested APK to existing production branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          apk="apk/skpay-5.5.0-test.apk"
+          test -f "$apk"
+          unzip -tq "$apk"
           git fetch origin refs/heads/cloudflare-pay-v2:refs/remotes/origin/cloudflare-pay-v2
           # Refuse to overwrite any newer backend changes.
           if ! git diff --quiet HEAD origin/cloudflare-pay-v2 -- cloudflare/accounts.js cloudflare/worker.js; then
@@ -124,5 +180,5 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add cloudflare/public/downloads/bazerbd-pay-accounts.apk
-          git commit -m "Publish tested skpay v5.4.0 website and Android APK"
+          git commit -m "Publish tested skpay v5.5.0 Android APK"
           git push origin HEAD:cloudflare-pay-v2
