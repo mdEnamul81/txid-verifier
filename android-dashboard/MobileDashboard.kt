@@ -133,6 +133,7 @@ internal fun MobileDashboardRoot(activity: MainActivity, resumeTick: Int) {
     val smsPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted -> smsGranted = granted }
     LaunchedEffect(resumeTick) { smsGranted = androidx.core.content.ContextCompat.checkSelfPermission(activity, android.Manifest.permission.RECEIVE_SMS) == android.content.pm.PackageManager.PERMISSION_GRANTED }
     val scope = rememberCoroutineScope()
+    var syncTick by remember { mutableStateOf(0) }
     val signedIn = loginKey.isNotEmpty()
     fun signOut() {
         gatewayLinked = false
@@ -304,7 +305,20 @@ internal fun MobileDashboardRoot(activity: MainActivity, resumeTick: Int) {
                                 item {
                                     val granted = smsGranted
                                     val lastContact = data?.optJSONObject("device")?.optString("last_seen").orEmpty()
-                                    val contactRecorded = lastContact.isNotBlank() && lastContact != "null"
+                                    val localContact = prefs.lastContactAt
+                                    val localText = if (localContact > 0) java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).apply { timeZone = java.util.TimeZone.getTimeZone("UTC") }.format(java.util.Date(localContact)) else ""
+                                    val shownContact = if (lastContact.isNotBlank() && lastContact != "null") lastContact else localText
+                                    val contactRecorded = shownContact.isNotBlank()
+                                    var counts by remember { mutableStateOf(listOf(0, 0, 0)) }
+                                    var lastErr by remember { mutableStateOf("") }
+                                    LaunchedEffect(syncTick, data) {
+                                        withContext(Dispatchers.IO) {
+                                            val d = AppDb.get(activity).dao()
+                                            counts = listOf(d.pendingNow(), d.failedNow(), d.sentNow())
+                                            lastErr = d.lastErrorNow().orEmpty()
+                                        }
+                                    }
+                                    val syncMsg = prefs.lastContactMsg
                                     Card(Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = Color.White), shape = RoundedCornerShape(16.dp)) {
                                         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                             Text("Gateway status", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
@@ -315,14 +329,29 @@ internal fun MobileDashboardRoot(activity: MainActivity, resumeTick: Int) {
                                             CompactStatus("Dashboard API", if (data?.optBoolean("ok") == true) "Connected" else "Unconfirmed", data?.optBoolean("ok") == true)
                                             HorizontalDivider(color = Color(0xFFEAF0F5))
                                             Text("Last gateway contact", style = MaterialTheme.typography.labelMedium, color = Color(0xFF64748B))
-                                            Text(if (contactRecorded) lastContact + " UTC" else "Not recorded", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                                            Text(if (contactRecorded) shownContact + " UTC" else "Not recorded", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                                            HorizontalDivider(color = Color(0xFFEAF0F5))
+                                            CompactStatus("Server connection", if (syncMsg == "OK") "OK" else if (syncMsg.isBlank()) "Not tested yet" else "Failed", syncMsg == "OK")
+                                            if (syncMsg.isNotBlank() && syncMsg != "OK") Text(syncMsg, style = MaterialTheme.typography.bodySmall, color = Color(0xFFB3261E))
+                                            HorizontalDivider(color = Color(0xFFEAF0F5))
+                                            Text("Phone queue: ${counts[0]} waiting · ${counts[2]} delivered · ${counts[1]} failed", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                                            if (lastErr.isNotBlank()) Text("Last error: $lastErr", style = MaterialTheme.typography.bodySmall, color = Color(0xFFB3261E))
                                             if (!granted) Button(enabled = !busy && gatewayLinked, onClick = { smsPermissionLauncher.launch(android.Manifest.permission.RECEIVE_SMS) }, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(10.dp)) { Text("Grant SMS permission") }
                                             OutlinedButton(onClick = { activity.startActivity(android.content.Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, android.net.Uri.parse("package:" + activity.packageName))) }, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(10.dp)) { Text("App permissions") }
                                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                                 OutlinedButton(enabled = !busy, onClick = { load(loginEmail, loginKey, range, appliedQuery, page) }, modifier = Modifier.weight(1f), shape = RoundedCornerShape(10.dp)) { Text("Refresh") }
-                                                Button(enabled = !busy && granted && gatewayLinked, onClick = { SyncWorker.enqueue(activity) }, modifier = Modifier.weight(1f), shape = RoundedCornerShape(10.dp)) { Text("Request sync") }
+                                                Button(enabled = !busy && granted && gatewayLinked, onClick = {
+                                                    SyncWorker.enqueue(activity)
+                                                    scope.launch {
+                                                        val r = withContext(Dispatchers.IO) { Api.heartbeat(prefs) }
+                                                        prefs.lastContactMsg = if (r.first) "OK" else r.second
+                                                        if (r.first) prefs.lastContactAt = System.currentTimeMillis()
+                                                        kotlinx.coroutines.delay(1500)
+                                                        syncTick++
+                                                    }
+                                                }, modifier = Modifier.weight(1f), shape = RoundedCornerShape(10.dp)) { Text("Request sync") }
                                             }
-                                            Text("Use only on your own receiving phone. A sync request does not confirm delivery.", style = MaterialTheme.typography.bodySmall, color = Color(0xFF64748B))
+                                            Text("Use only on your own receiving phone. Contact time is stamped by the server when this phone reaches it.", style = MaterialTheme.typography.bodySmall, color = Color(0xFF64748B))
                                         }
                                     }
                                 }
