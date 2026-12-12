@@ -95,15 +95,12 @@ async function settings(env,a,d){const m=normalizeMethod(d.method),num=String(d.
 async function review(env,a,d){const m=normalizeMethod(d.method),t=txid(d.txid),decision=d.decision,ref=String(d.reference||'').trim();if(!['verified','rejected'].includes(decision)||d.confirmed!=='yes'||ref.length<3||ref.length>160)fail(422,'Confirm comparison with official payment record');const r=await stmt(env,"UPDATE self_payments SET status=?,reference=?,reviewed_at=CURRENT_TIMESTAMP WHERE account_id=? AND method=? AND txid=? AND status='pending_review'",decision,ref,a.id,m,t).run();if(r.meta.changes!==1)fail(409,'Report missing or already reviewed');}
 async function sms(req,env){
  const a=await uploader(req,env),d=await data(req),m=normalizeMethod(d.method),t=txid(d.txid),p=amount(d.amount);
- // Authorized gateway report: exact TXID+amount from the account's own device key. If the
- // method is enabled with a receiving number the report is verified automatically (no admin step).
- // The unique (account,method,txid) key plus self_bot_claims keep every TXID single-use.
+ // SMS reports remain pending until independently verified.
  const r=await env.DB.batch([
   stmt(env,'INSERT OR IGNORE INTO self_payments(account_id,method,txid,amount_paisa) VALUES(?,?,?,?)',a.id,m,t,p),
-  stmt(env,"UPDATE self_payments SET status='verified',reference='sms:auto',reviewed_at=CURRENT_TIMESTAMP WHERE account_id=? AND method=? AND txid=? AND amount_paisa=? AND status='pending_review' AND EXISTS(SELECT 1 FROM self_methods x WHERE x.account_id=? AND x.method=? AND x.enabled=1 AND x.account_number<>'')",a.id,m,t,p,a.id,m),
   stmt(env,'SELECT amount_paisa,status FROM self_payments WHERE account_id=? AND method=? AND txid=?',a.id,m,t)
  ]);
- const row=r[2].results[0];
+ const row=r[1].results[0];
  if(!row||row.amount_paisa!==p)fail(409,'Conflicting payment report');
  return json({ok:true,success:true,duplicate:r[0].meta.changes===0,payment_status:row.status});
 }
@@ -161,7 +158,7 @@ async function botGatewayStatus(env,a){
  let configured=false;
  try{const u=new URL(env.SETTLEMENT_VERIFIER_URL);configured=env.SETTLEMENT_VERIFIER_ACCOUNT_ID===a.id&&typeof env.SETTLEMENT_VERIFIER_SECRET==='string'&&env.SETTLEMENT_VERIFIER_SECRET.length>=32&&u.protocol==='https:'&&!u.username&&!u.password;}catch{}
  const states=Object.fromEntries(counts.results.map(r=>[r.status,r.count]));
- return json({ok:true,verification_mode:configured?'independent_source_configured':'sms_auto_match',source_configured:configured,source_health:'not_tested',last_gateway_contact:device?.last_seen||null,enabled_methods:enabled.results.map(r=>r.method),reports:{pending_review:states.pending_review||0,verified:states.verified||0,rejected:states.rejected||0}});
+ return json({ok:true,verification_mode:configured?'independent_source_configured':'independent_review_required',source_configured:configured,source_health:'not_tested',last_gateway_contact:device?.last_seen||null,enabled_methods:enabled.results.map(r=>r.method),reports:{pending_review:states.pending_review||0,verified:states.verified||0,rejected:states.rejected||0}});
 }
 async function botClaim(req,env,a){
  const d=await data(req),m=normalizeMethod(d.method),t=txid(d.txid),p=amount(d.amount),order=String(d.order_id||'').trim();
@@ -180,7 +177,7 @@ async function botClaim(req,env,a){
  if(!row)fail(409,'Payment not independently verified, amount mismatch, or already claimed');
  if(row.method!==m||row.txid!==t||row.amount_paisa!==p)fail(409,'Order already bound to another payment');
  const source=await stmt(env,'SELECT reference FROM self_source_settlements WHERE account_id=? AND order_id=? AND method=? AND txid=? AND amount_paisa=?',a.id,order,m,t,p).first();
- return json({ok:true,claim:row,duplicate,verification:source?'source_confirmed':'sms_auto_match',notice:'Apply credit idempotently in your bot database only after confirming the order belongs to the intended user.'});
+ return json({ok:true,claim:row,duplicate,verification:source?'source_confirmed':'independent_review',notice:'Apply credit idempotently in your bot database only after confirming the order belongs to the intended user.'});
 }
 async function csrf(env,a){return hash(env.ADMIN_KEY+':self-form:'+a.key_hash);}
 function webPage(s,token){
