@@ -28,4 +28,42 @@ const B={'x-bot-key':j.bot_key};
 [s,j]=await call('/api/self/bot/claim','POST',B,{order_id:'o3',method:'bkash',txid:'AB12CD34EF',amount:'100'});ok(s===409,'pending (pre-enable) report not claimable');
 [s,j]=await call('/api/self/bot/claim','POST',B,{order_id:'o4',method:'bkash',txid:'NOPE000000',amount:'10'});ok(s===409,'unknown txid rejected');
 [s,j]=await call('/api/self/bot/status','GET',B);ok(s===200&&j.last_gateway_contact,'status shows contact');
+
+ // Automatic settlement adapter integration: fixture only, no live provider calls.
+ const accountId=db.prepare('SELECT id FROM self_accounts WHERE email=?').get('a@b.com').id;
+ env.SETTLEMENT_VERIFIER_ACCOUNT_ID=accountId;
+ env.SETTLEMENT_VERIFIER_URL='https://settlement.example.invalid/verify';
+ env.SETTLEMENT_VERIFIER_SECRET='fixture-only-secret-'.repeat(3);
+ const originalFetch=globalThis.fetch;
+ let evidenceMode='wrong-order', requests=0;
+ try {
+   globalThis.fetch=async (url,options)=>{
+     requests++;
+     if(String(url)!==env.SETTLEMENT_VERIFIER_URL || options.headers.Authorization!=='Bearer '+env.SETTLEMENT_VERIFIER_SECRET) throw new Error('Unexpected verifier request');
+     const d=JSON.parse(options.body);
+     if(evidenceMode==='unavailable') return new Response('',{status:503});
+     // A fixed simulated provider record; never used in production.
+     return Response.json({status:'settled',currency:'BDT',account_id:accountId,method:'bkash',txid:'AUTOEXAMPLE01',amount_paisa:evidenceMode==='wrong-amount'?1001:1000,recipient:evidenceMode==='wrong-recipient'?'01812345678':'01712345678',order_id:evidenceMode==='wrong-order'?'different-order':'auto-order',reference:'fixture-settlement-01'});
+   };
+   [s,j]=await call('/api/self/bot/status','GET',B);
+   ok(s===200&&j.source_configured===true,'automatic source configured');
+   [s,j]=await call('/api/sms','POST',H,{method:'bkash',txid:'AUTOEXAMPLE01',amount:'10.00'});
+   ok(s===200&&j.payment_status==='pending_review','automatic flow starts with pending SMS');
+   const request={order_id:'auto-order',method:'bkash',txid:'AUTOEXAMPLE01',amount:'10.00'};
+   for(const mode of ['wrong-order','wrong-amount','wrong-recipient','unavailable']){
+     evidenceMode=mode;
+     [s,j]=await call('/api/self/bot/claim','POST',B,request);
+     ok(s===409,'automatic claim rejects '+mode);
+   }
+   ok(db.prepare("SELECT status FROM self_payments WHERE txid='AUTOEXAMPLE01'").get().status==='pending_review','failed verification does not modify payment');
+   evidenceMode='valid';
+   [s,j]=await call('/api/self/bot/claim','POST',B,request);
+   ok(s===200&&j.verification==='source_confirmed'&&j.claim.amount_paisa===1000&&!j.duplicate,'automatic settlement claim succeeds without admin review');
+   const callsAfterSuccess=requests;
+   [s,j]=await call('/api/self/bot/claim','POST',B,request);
+   ok(s===200&&j.duplicate===true&&requests===callsAfterSuccess,'automatic claim retry is idempotent');
+   [s,j]=await call('/api/self/bot/claim','POST',B,{...request,order_id:'another-order'});
+   ok(s===409,'automatic settlement cannot credit another order');
+ } finally {globalThis.fetch=originalFetch;}
+
 console.log('ALL',n,'PASSED');
