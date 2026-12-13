@@ -20,6 +20,13 @@ const last=db.prepare('select last_seen from self_accounts').get().last_seen;ok(
 // bot
 [s,j]=await call('/api/self/bot/settings','POST',{'x-device-key':key,'x-login-email':'a@b.com'},{action:'create'});ok(s===200&&j.bot_key,'bot key '+JSON.stringify(j));
 const B={'x-bot-key':j.bot_key};
+[s,j]=await call('/api/self/bot/lookup','POST',{}, {method:'bkash',txid:'XY99ZZ11AA'});
+ok(s===401,'lookup requires bot authentication');
+[s,j]=await call('/api/self/bot/lookup','POST',B,{method:'bkash',txid:'XY99ZZ11AA'});
+ok(s===200&&j.amount_paisa===25000&&j.report_status==='pending_review'&&j.spendable===false,'lookup reports exact amount but never spendable');
+[s,j]=await call('/api/self/bot/lookup','POST',B,{method:'bkash',txid:'NONEXISTENT'});
+ok(s===404,'lookup rejects unknown TXID');
+
 [s,j]=await call('/api/self/bot/claim','POST',B,{order_id:'o1',method:'bkash',txid:'XY99ZZ11AA',amount:'250'});ok(s===409,'unreviewed SMS cannot credit');
 [s,j]=await call('/api/self/review','POST',{'x-device-key':key,'x-login-email':'a@b.com'},{method:'bkash',txid:'XY99ZZ11AA',decision:'verified',reference:'official-test-record',confirmed:'yes'});ok(s===200,'independent review accepted');
 [s,j]=await call('/api/self/bot/claim','POST',B,{order_id:'o1',method:'bkash',txid:'XY99ZZ11AA',amount:'250'});ok(s===200&&j.claim&&!j.duplicate,'claim ok '+JSON.stringify(j));
