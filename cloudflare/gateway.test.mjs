@@ -73,4 +73,12 @@ ok(s===404,'lookup rejects unknown TXID');
    ok(s===409,'automatic settlement cannot credit another order');
  } finally {globalThis.fetch=originalFetch;}
 
+
+[s,j]=await call('/api/self/bot/methods','POST',B,{});
+ok(s===200&&j.methods.some(x=>x.name==='bkash'&&x.personal==='01712345678'&&x.active_payments.personal===true),'own payment methods format');
+[s,j]=await call('/api/self/bot/methods','POST',{},{});
+ok(s===401,'own payment methods require bot authentication');
+[s,j]=await call('/api/self/bot/methods','GET',B);
+ok(s===200&&j.methods.some(x=>x.method==='bkash'&&x.account_number==='01712345678'),'legacy GET payment methods preserved');
+
 console.log('ALL',n,'PASSED');
