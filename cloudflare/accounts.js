@@ -409,6 +409,7 @@ export async function accountRoute(req,env){
   if(p==='/api/sms'&&v==='POST')return await sms(req,env);
   if(p==='/api/mobile/dashboard'&&v==='GET'){const a=await auth(req,env);return json(await snapshot(env,a,u));}
   if(p==='/api/self/bot/settings'&&v==='POST'){const a=await auth(req,env);return json(await botSettings(env,a,await data(req)));}
+  if(p==='/api/self/bot/methods'&&v==='POST'){const a=await botAuth(req,env);const r=await stmt(env,"SELECT method,account_number,account_type FROM self_methods WHERE account_id=? AND enabled=1 AND account_number<>'' ORDER BY method",a.id).all();return json({ok:true,methods:r.results.map(x=>{const pay=x.account_type==='merchant';return {name:x.method,active_payments:{personal:!pay,agent:false,payment:pay},personal:pay?'':x.account_number,agent:'',payment:pay?x.account_number:''};})});}
   if(p==='/api/self/bot/methods'&&v==='GET'){const a=await botAuth(req,env);const m=await stmt(env,'SELECT method,account_number,account_type FROM self_methods WHERE account_id=? AND enabled=1 ORDER BY method',a.id).all();return json({ok:true,methods:m.results});}
   if(p==='/api/self/bot/test-match'&&v==='POST'){const a=await botAuth(req,env);return await botTestMatch(req,env,a);}
   if(p==='/api/self/bot/lookup'&&v==='POST'){const a=await botAuth(req,env);return await botLookup(req,env,a);}
