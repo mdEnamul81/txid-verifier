@@ -81,4 +81,24 @@ ok(s===401,'own payment methods require bot authentication');
 [s,j]=await call('/api/self/bot/methods','GET',B);
 ok(s===200&&j.methods.some(x=>x.method==='bkash'&&x.account_number==='01712345678'),'legacy GET payment methods preserved');
 
+
+const smsNow=Math.floor(Date.now()/1000)-5;
+const smsRequest={method:'bkash',txid:'SMSMODE0001',amount:'10.00',order_id:'sms-order-1',user_ref:'user-1',order_created_at:smsNow};
+const autoCall=(d,h=B)=>call('/api/self/bot/auto-claim','POST',h,d);
+[s,j]=await call('/api/sms','POST',H,{method:'bkash',txid:smsRequest.txid,amount:smsRequest.amount});
+ok(s===200,'SMS matching fixture stored');
+[s,j]=await autoCall(smsRequest);ok(s===403,'SMS matching off by default');
+env.AUTO_SMS_VERIFY_ACCOUNT_ID=accountId;
+[s,j]=await autoCall(smsRequest,{});ok(s===401,'SMS matching requires bot key');
+[s,j]=await autoCall({...smsRequest,amount:'11.00'});ok(s===409,'SMS amount mismatch rejected');
+[s,j]=await autoCall({...smsRequest,order_created_at:smsNow-3600});ok(s===409,'SMS stale order rejected');
+[s,j]=await autoCall(smsRequest);ok(s===200&&j.verification==='sms_auto'&&j.settlement_confirmed===false&&!j.duplicate,'opt-in SMS match not independent confirmation');
+ok(db.prepare("SELECT status FROM self_payments WHERE txid='SMSMODE0001'").get().status==='sms_matched','SMS status distinct from verified settlement');
+[s,j]=await autoCall({...smsRequest,order_created_at:smsNow-3600});ok(s===200&&j.duplicate===true,'same order retry remains idempotent');
+[s,j]=await autoCall({...smsRequest,user_ref:'other-user'});ok(s===409,'different user retry rejected');
+[s,j]=await autoCall({...smsRequest,order_id:'sms-other'});ok(s===409,'duplicate TXID rejected');
+[s,j]=await call('/api/self/bot/claim','POST',B,smsRequest);ok(s===409,'SMS claim cannot masquerade as independent verification');
+[s,j]=await call('/api/self/bot/status','GET',B);ok(s===200&&j.auto_sms.enabled&&j.sms_matched===1,'SMS mode status visible');
+delete env.AUTO_SMS_VERIFY_ACCOUNT_ID;
+
 console.log('ALL',n,'PASSED');
