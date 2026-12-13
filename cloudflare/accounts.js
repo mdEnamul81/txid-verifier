@@ -27,6 +27,7 @@ export const schema=[
  "CREATE TABLE IF NOT EXISTS self_signup_limits(bucket TEXT PRIMARY KEY,count INTEGER NOT NULL,day TEXT NOT NULL)",
  "CREATE TABLE IF NOT EXISTS self_bot_keys(account_id TEXT PRIMARY KEY REFERENCES self_accounts(id), key_hash TEXT NOT NULL UNIQUE, enabled INTEGER NOT NULL DEFAULT 0)",
  "CREATE TABLE IF NOT EXISTS self_bot_claims(account_id TEXT NOT NULL REFERENCES self_accounts(id), order_id TEXT NOT NULL, method TEXT NOT NULL, txid TEXT NOT NULL, amount_paisa INTEGER NOT NULL, claimed_at TEXT DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(account_id,order_id), UNIQUE(account_id,method,txid))",
+ "CREATE TABLE IF NOT EXISTS self_auto_sms_claims(account_id TEXT NOT NULL REFERENCES self_accounts(id),order_id TEXT NOT NULL,user_ref TEXT NOT NULL,method TEXT NOT NULL,txid TEXT NOT NULL,amount_paisa INTEGER NOT NULL CHECK(amount_paisa>0),day TEXT NOT NULL,PRIMARY KEY(account_id,order_id),UNIQUE(method,txid))",
  "CREATE TABLE IF NOT EXISTS self_source_settlements(account_id TEXT NOT NULL REFERENCES self_accounts(id),order_id TEXT NOT NULL,method TEXT NOT NULL,txid TEXT NOT NULL,amount_paisa INTEGER NOT NULL,reference TEXT NOT NULL,PRIMARY KEY(method,txid),UNIQUE(account_id,order_id))",
  "CREATE TABLE IF NOT EXISTS self_web_sessions(token_hash TEXT PRIMARY KEY,account_id TEXT NOT NULL REFERENCES self_accounts(id),expires INTEGER NOT NULL)",
  "CREATE TABLE IF NOT EXISTS self_web_passwords(email TEXT PRIMARY KEY,account_id TEXT NOT NULL UNIQUE REFERENCES self_accounts(id),salt TEXT NOT NULL,digest TEXT NOT NULL)",
@@ -158,6 +159,29 @@ async function botLookup(req,env,a){
  if(!row)fail(404,'No unclaimed payment report for this TXID');
  return json({ok:true,method:m,txid:t,amount_paisa:row.amount_paisa,report_status:row.status,spendable:false,notice:'Informational only. Credit requires a successful independently verified claim.'});
 }
+// Owner opt-in SMS matching. This is not independent settlement confirmation.
+function autoSmsConfig(env,a){
+ if(!a||env.AUTO_SMS_VERIFY_ACCOUNT_ID!==a.id)return null;
+ const num=(v,d,lo,hi)=>{const n=Number(v);return Number.isSafeInteger(n)&&n>=lo&&n<=hi?n:d;};
+ return {max:num(env.AUTO_SMS_MAX_PAISA,100000,100,100000),daily:num(env.AUTO_SMS_DAILY_PAISA,300000,100,300000),total:num(env.AUTO_SMS_ACCOUNT_DAILY_PAISA,1000000,100,1000000),window:1800};
+}
+async function botAutoClaim(req,env,a){
+ const cfg=autoSmsConfig(env,a);if(!cfg)fail(403,'Automatic SMS matching is disabled');
+ const d=await data(req),m=normalizeMethod(d.method),t=txid(d.txid),p=amount(d.amount),order=String(d.order_id||'').trim(),user=String(d.user_ref||'').trim();
+ if(!/^[a-zA-Z0-9_.:-]{1,100}$/.test(order)||!/^[a-zA-Z0-9_.:-]{1,64}$/.test(user))fail(422,'Invalid order or user reference');
+ const existing=await stmt(env,"SELECT c.order_id,c.method,c.txid,c.amount_paisa,c.claimed_at,s.user_ref FROM self_bot_claims c JOIN self_auto_sms_claims s ON c.account_id=s.account_id AND c.order_id=s.order_id AND c.method=s.method AND c.txid=s.txid AND c.amount_paisa=s.amount_paisa WHERE c.account_id=? AND c.order_id=?",a.id,order).first();
+ if(existing){if(existing.user_ref!==user||existing.method!==m||existing.txid!==t||existing.amount_paisa!==p)fail(409,'Order already bound');const {user_ref,...row}=existing;return json({ok:true,claim:row,duplicate:true,verification:'sms_auto',settlement_confirmed:false});}
+ const created=Number(d.order_created_at),now=Math.floor(Date.now()/1000);
+ if(!Number.isSafeInteger(created)||created>now||now-created>cfg.window||p>cfg.max)fail(409,'Order age or amount exceeds automatic limit');
+ const rs=await env.DB.batch([
+ stmt(env,"INSERT OR IGNORE INTO self_auto_sms_claims(account_id,order_id,user_ref,method,txid,amount_paisa,day) SELECT p.account_id,?,?,p.method,p.txid,p.amount_paisa,date('now','+6 hours') FROM self_payments p JOIN self_methods m ON m.account_id=p.account_id AND m.method=p.method WHERE p.account_id=? AND p.method=? AND p.txid=? AND p.amount_paisa=? AND p.status='pending_review' AND p.reported_at>=datetime(?,'unixepoch') AND m.enabled=1 AND m.account_number<>'' AND NOT EXISTS(SELECT 1 FROM self_bot_claims c WHERE (c.account_id=p.account_id AND c.order_id=?) OR (c.method=p.method AND c.txid=p.txid)) AND (SELECT COALESCE(SUM(amount_paisa),0) FROM self_auto_sms_claims WHERE account_id=? AND user_ref=? AND day=date('now','+6 hours'))+?<=? AND (SELECT COALESCE(SUM(amount_paisa),0) FROM self_auto_sms_claims WHERE account_id=? AND day=date('now','+6 hours'))+?<=?",order,user,a.id,m,t,p,created,order,a.id,user,p,cfg.daily,a.id,p,cfg.total),
+ stmt(env,"INSERT OR IGNORE INTO self_bot_claims(account_id,order_id,method,txid,amount_paisa) SELECT account_id,order_id,method,txid,amount_paisa FROM self_auto_sms_claims WHERE account_id=? AND order_id=? AND user_ref=? AND method=? AND txid=? AND amount_paisa=?",a.id,order,user,m,t,p),
+ stmt(env,"UPDATE self_payments SET status='sms_matched',reference=?,reviewed_at=CURRENT_TIMESTAMP WHERE account_id=? AND method=? AND txid=? AND amount_paisa=? AND status='pending_review' AND EXISTS(SELECT 1 FROM self_auto_sms_claims s JOIN self_bot_claims c ON c.account_id=s.account_id AND c.order_id=s.order_id AND c.method=s.method AND c.txid=s.txid AND c.amount_paisa=s.amount_paisa WHERE s.account_id=? AND s.order_id=? AND s.user_ref=? AND s.method=? AND s.txid=? AND s.amount_paisa=?)",'auto-sms:'+order,a.id,m,t,p,a.id,order,user,m,t,p),
+ stmt(env,"SELECT c.order_id,c.method,c.txid,c.amount_paisa,c.claimed_at FROM self_bot_claims c JOIN self_auto_sms_claims s ON c.account_id=s.account_id AND c.order_id=s.order_id AND c.method=s.method AND c.txid=s.txid AND c.amount_paisa=s.amount_paisa WHERE c.account_id=? AND c.order_id=? AND s.user_ref=? AND c.method=? AND c.txid=? AND c.amount_paisa=?",a.id,order,user,m,t,p)
+ ]);
+ const row=rs[3].results[0];if(!row)fail(409,'SMS match unavailable, mismatched, used, or over limit');
+ return json({ok:true,claim:row,duplicate:rs[1].meta.changes===0,verification:'sms_auto',settlement_confirmed:false});
+}
 async function botGatewayStatus(env,a){
  const device=await stmt(env,'SELECT last_seen FROM self_accounts WHERE id=?',a.id).first();
  const counts=await stmt(env,"SELECT status,COUNT(*) AS count FROM self_payments WHERE account_id=? GROUP BY status",a.id).all();
@@ -165,7 +189,7 @@ async function botGatewayStatus(env,a){
  let configured=false;
  try{const u=new URL(env.SETTLEMENT_VERIFIER_URL);configured=env.SETTLEMENT_VERIFIER_ACCOUNT_ID===a.id&&typeof env.SETTLEMENT_VERIFIER_SECRET==='string'&&env.SETTLEMENT_VERIFIER_SECRET.length>=32&&u.protocol==='https:'&&!u.username&&!u.password;}catch{}
  const states=Object.fromEntries(counts.results.map(r=>[r.status,r.count]));
- return json({ok:true,verification_mode:configured?'independent_source_configured':'independent_review_required',source_configured:configured,source_health:'not_tested',last_gateway_contact:device?.last_seen||null,enabled_methods:enabled.results.map(r=>r.method),reports:{pending_review:states.pending_review||0,verified:states.verified||0,rejected:states.rejected||0}});
+ const auto=autoSmsConfig(env,a);return json({ok:true,account_id:a.id,auto_sms:auto?{enabled:true,max_paisa:auto.max,daily_paisa_per_user:auto.daily,daily_paisa_account:auto.total,window_seconds:auto.window}:{enabled:false},sms_matched:states.sms_matched||0,verification_mode:configured?'independent_source_configured':auto?'sms_auto_with_limits':'independent_review_required',source_configured:configured,source_health:'not_tested',last_gateway_contact:device?.last_seen||null,enabled_methods:enabled.results.map(r=>r.method),reports:{pending_review:states.pending_review||0,verified:states.verified||0,rejected:states.rejected||0}});
 }
 async function botClaim(req,env,a){
  const d=await data(req),m=normalizeMethod(d.method),t=txid(d.txid),p=amount(d.amount),order=String(d.order_id||'').trim();
@@ -184,6 +208,7 @@ async function botClaim(req,env,a){
  if(!row)fail(409,'Payment not independently verified, amount mismatch, or already claimed');
  if(row.method!==m||row.txid!==t||row.amount_paisa!==p)fail(409,'Order already bound to another payment');
  const source=await stmt(env,'SELECT reference FROM self_source_settlements WHERE account_id=? AND order_id=? AND method=? AND txid=? AND amount_paisa=?',a.id,order,m,t,p).first();
+ const payment=await stmt(env,'SELECT status FROM self_payments WHERE account_id=? AND method=? AND txid=?',a.id,m,t).first();if(payment?.status==='sms_matched')fail(409,'Use auto-claim with the original user reference for SMS-matched orders');
  return json({ok:true,claim:row,duplicate,verification:source?'source_confirmed':'independent_review',notice:'Apply credit idempotently in your bot database only after confirming the order belongs to the intended user.'});
 }
 async function csrf(env,a){return hash(env.ADMIN_KEY+':self-form:'+a.key_hash);}
@@ -413,6 +438,7 @@ export async function accountRoute(req,env){
   if(p==='/api/self/bot/methods'&&v==='GET'){const a=await botAuth(req,env);const m=await stmt(env,'SELECT method,account_number,account_type FROM self_methods WHERE account_id=? AND enabled=1 ORDER BY method',a.id).all();return json({ok:true,methods:m.results});}
   if(p==='/api/self/bot/test-match'&&v==='POST'){const a=await botAuth(req,env);return await botTestMatch(req,env,a);}
   if(p==='/api/self/bot/lookup'&&v==='POST'){const a=await botAuth(req,env);return await botLookup(req,env,a);}
+  if(p==='/api/self/bot/auto-claim'&&v==='POST'){const a=await botAuth(req,env);return await botAutoClaim(req,env,a);}
   if(p==='/api/self/bot/status'&&v==='GET'){const a=await botAuth(req,env);return await botGatewayStatus(env,a);}
   if(p==='/api/self/bot/claim'&&v==='POST'){const a=await botAuth(req,env);return await botClaim(req,env,a);}
   if(p==='/api/self/settings'&&v==='POST'){const a=await auth(req,env);await settings(env,a,await data(req));return json({ok:true});}
